@@ -1719,7 +1719,7 @@ impl TransferManager {
         })
         .await;
 
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<FolderFile>(256);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<FolderFile>(512);
         // The sidecar remembers every file found so far *and* every listing that
         // already completed. Resuming therefore neither re-lists the whole tree
         // (which is what hammered the drive's API into "too many requests") nor
@@ -1798,7 +1798,10 @@ impl TransferManager {
                 self.drop_children(&ids, "canceled").await;
                 return;
             }
-            let can_take = walking && live.len() < FOLDER_WINDOW;
+            // Files parked while the partials drained still have to start after
+            // the walk is over, so the queue — not the walk — is what keeps
+            // dispatching possible.
+            let can_take = live.len() < FOLDER_WINDOW && (walking || !front.is_empty());
             tokio::select! {
                 biased;
                 _ = token.cancelled() => {
@@ -1953,7 +1956,10 @@ impl TransferManager {
             let size = bytes_found.max(transferred);
             done = done_files.len() as u64;
             failed = failed_files.len() as u64;
-            let listing = walking;
+            // "读取中" only while the walk has starved the queue — saying it
+            // the whole way through is what made the row flip between two
+            // states even though bytes were flowing.
+            let listing = walking && live.is_empty() && front.is_empty();
             self.patch(&id, &app, move |t| {
                 t.transferred = transferred;
                 t.size = size;
@@ -2749,6 +2755,42 @@ impl TransferManager {
 /// Walks a folder on a drive and hands every file to `tx` with its path inside
 /// the folder. Runs on its own task so the supervisor below never waits on a
 /// listing while it could be starting downloads.
+/// How many directories are listed at the same time.
+///
+/// One listing at a time made a folder of many small directories crawl: 24
+/// downloads finished while the walker was still asking for the next folder,
+/// the row flipped between "下载中" and "读取中", and the queue sat idle in
+/// between. Directories are independent, so several can be in flight while the
+/// files already found keep downloading.
+const WALK_PARALLEL: usize = 6;
+
+/// One `list` with the retries a rate-limited drive needs. `None` means the
+/// directory is skipped after `WALK_RETRIES` attempts.
+async fn list_directories(
+    drive: &Arc<dyn DriveProvider>,
+    fid: &str,
+    token: &CancellationToken,
+) -> Option<crate::providers::DirListing> {
+    for attempt in 0..WALK_RETRIES {
+        if token.is_cancelled() {
+            return None;
+        }
+        match drive.list(fid).await {
+            Ok(found) => return Some(found),
+            Err(err) => {
+                crate::ylog!("文件夹读取失败 {fid}（第 {} 次）：{err}", attempt + 1);
+                if attempt + 1 < WALK_RETRIES {
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        WALK_BACKOFF_MS << attempt,
+                    ))
+                    .await;
+                }
+            }
+        }
+    }
+    None
+}
+
 async fn walk_folder(
     drive: Arc<dyn DriveProvider>,
     root: String,
@@ -2758,17 +2800,32 @@ async fn walk_folder(
     cache: std::collections::HashMap<String, Vec<SubDir>>,
     manifest: Option<PathBuf>,
 ) {
+    use futures_util::StreamExt;
+
+    type Found = (String, PathBuf, usize, Option<crate::providers::DirListing>);
     let mut queue: std::collections::VecDeque<(String, PathBuf, usize)> =
         std::collections::VecDeque::new();
     queue.push_back((root, prefix, 0));
-    while let Some((fid, dir, depth)) = queue.pop_front() {
+    let mut running: futures_util::stream::FuturesUnordered<
+        std::pin::Pin<Box<dyn std::future::Future<Output = Found> + Send>>,
+    > = futures_util::stream::FuturesUnordered::new();
+
+    loop {
         if token.is_cancelled() {
             return;
         }
-        // Already listed in an earlier run: its files are in the sidecar and
-        // its children are cached, so there is nothing to ask the drive for.
-        if let Some(subs) = cache.get(&fid) {
-            if depth < FOLDER_MAX_DEPTH {
+        // Keep the pool full. Cached directories cost nothing, so they are
+        // drained straight into the queue instead of a worker slot.
+        while running.len() < WALK_PARALLEL {
+            let Some((fid, dir, depth)) = queue.pop_front() else {
+                break;
+            };
+            if depth > FOLDER_MAX_DEPTH {
+                continue;
+            }
+            // Already listed in an earlier run: its files are in the sidecar and
+            // its children are cached, so there is nothing to ask the drive for.
+            if let Some(subs) = cache.get(&fid) {
                 for sub in subs {
                     queue.push_back((
                         sub.fid.clone(),
@@ -2776,34 +2833,23 @@ async fn walk_folder(
                         depth + 1,
                     ));
                 }
+                continue;
             }
-            continue;
+            let drive = Arc::clone(&drive);
+            let token = token.clone();
+            let job_fid = fid;
+            running.push(Box::pin(async move {
+                let found = list_directories(&drive, &job_fid, &token).await;
+                (job_fid, dir, depth, found)
+            }));
         }
-        // A rate-limited drive answers with "too many requests" for a while;
-        // skipping the directory would silently drop its files, so back off and
-        // try again before giving up on it.
-        let mut listing = None;
-        for attempt in 0..WALK_RETRIES {
-            if token.is_cancelled() {
-                return;
-            }
-            match drive.list(&fid).await {
-                Ok(found) => {
-                    listing = Some(found);
-                    break;
-                }
-                Err(err) => {
-                    crate::ylog!("文件夹读取失败 {fid}（第 {} 次）：{err}", attempt + 1);
-                    if attempt + 1 < WALK_RETRIES {
-                        tokio::time::sleep(std::time::Duration::from_millis(
-                            WALK_BACKOFF_MS << attempt,
-                        ))
-                        .await;
-                    }
-                }
-            }
+        let Some((fid, dir, depth, found)) = running.next().await else {
+            break;
+        };
+        if token.is_cancelled() {
+            return;
         }
-        let Some(listing) = listing else {
+        let Some(listing) = found else {
             continue;
         };
         let mut subs: Vec<SubDir> = Vec::new();
