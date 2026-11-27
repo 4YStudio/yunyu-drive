@@ -32,8 +32,41 @@ impl From<libquarkpan::QuarkPanError> for AppError {
 
 impl From<std::io::Error> for AppError {
     fn from(value: std::io::Error) -> Self {
-        Self(format!("文件读写失败：{value}"))
+        Self(io_message(&value, None))
     }
+}
+
+/// What a local file error means, in words someone can act on.
+///
+/// A raw `输入/输出错误 (os error 5)` points at the network drive when the
+/// real problem is the local one — a folder on a stick that was pulled out, a
+/// file renamed mid-transfer. Naming the cause costs nothing and saves a
+/// support round trip.
+pub fn io_message(err: &std::io::Error, path: Option<&std::path::Path>) -> String {
+    let what = match (err.kind(), err.raw_os_error()) {
+        (std::io::ErrorKind::NotFound, _) => "找不到这个文件（可能已被移动或删除）",
+        (std::io::ErrorKind::PermissionDenied, _) => "没有访问权限",
+        (_, Some(5)) => "读取失败（输入/输出错误），文件可能已被移动、所在磁盘已卸载或介质异常",
+        (_, Some(28)) => "磁盘空间不足",
+        (std::io::ErrorKind::AlreadyExists, _) => "同名文件已存在",
+        (std::io::ErrorKind::IsADirectory, _) => "这是一个文件夹，不是文件",
+        (_, _) if err.to_string().contains("Is a directory") => "这是一个文件夹，不是文件",
+        (_, _) => "文件读写失败",
+    };
+    match path {
+        Some(path) => format!("{what}：{}（{err}）", path.display()),
+        None => format!("{what}：{err}"),
+    }
+}
+
+/// True when an error text came from reading a local file (as opposed to the
+/// drive): used to add the path where the first message had none.
+pub fn is_local_file_error(text: &str) -> bool {
+    text.contains("文件读写失败")
+        || text.contains("输入/输出错误")
+        || text.contains("找不到这个文件")
+        || text.contains("没有访问权限")
+        || text.contains("磁盘空间不足")
 }
 
 impl From<reqwest::Error> for AppError {
@@ -108,3 +141,34 @@ fn describe(err: &libquarkpan::QuarkPanError) -> String {
 }
 
 pub type AppResult<T> = Result<T, AppError>;
+
+#[cfg(test)]
+mod io_message_tests {
+    use super::*;
+
+    fn raw(code: i32) -> std::io::Error {
+        std::io::Error::from_raw_os_error(code)
+    }
+
+    #[test]
+    fn an_io_error_names_the_cause_instead_of_the_number() {
+        let e = raw(5);
+        assert!(io_message(&e, None).contains("输入/输出错误"));
+        assert!(is_local_file_error(&io_message(&e, None)));
+        assert!(io_message(&raw(28), None).contains("磁盘空间不足"));
+        let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert!(io_message(&missing, None).contains("找不到这个文件"));
+    }
+
+    #[test]
+    fn the_path_is_appended_when_there_is_one() {
+        let path = std::path::Path::new("/home/me/桌面/报表.xlsx");
+        let text = io_message(&raw(5), Some(path));
+        assert!(text.contains("/home/me/桌面/报表.xlsx"), "{text}");
+    }
+
+    #[test]
+    fn a_drive_side_error_is_not_mistaken_for_a_local_one() {
+        assert!(!is_local_file_error("阿里云盘：请求失败（HTTP 503）"));
+    }
+}

@@ -2474,13 +2474,16 @@ impl TransferManager {
                 }
                 Err(err) => {
                     let canceled = token.is_cancelled();
-                    finish_failed(&manager, &handle, &id, err.to_string(), canceled).await;
+                    // A read failure inside the provider knows no file name; the
+                    // task does, so put it back before the user sees the message.
+                    let message = if crate::error::is_local_file_error(&err.0) {
+                        format!("读取本地文件失败：{}（{}）", path.display(), err)
+                    } else {
+                        err.to_string()
+                    };
+                    finish_failed(&manager, &handle, &id, message.clone(), canceled).await;
                     if !canceled && announce {
-                        crate::tray::notify(
-                            &handle,
-                            "上传失败",
-                            &format!("{file_name}：{err}"),
-                        );
+                        crate::tray::notify(&handle, "上传失败", &format!("{file_name}：{message}"));
                     }
                 }
             }
