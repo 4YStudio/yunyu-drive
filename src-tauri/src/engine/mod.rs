@@ -278,6 +278,14 @@ pub async fn download_with_stats(
         Some(saved) if resumable => saved,
         _ => {
             // No usable state: throw away whatever was there and plan afresh.
+            crate::ylog!(
+                "engine: {} | plan_missing_or_unusable | saved={} | resumable={} | total={} | bytes={}",
+                part.display(),
+                saved.is_some(),
+                resumable,
+                saved.as_ref().map(|s| s.total).unwrap_or(0),
+                saved.as_ref().map(|s| s.bytes()).unwrap_or(0)
+            );
             meta::Progress::discard(part);
             meta::Progress::with_source(size, plan::split(size, connections), identity)
         }

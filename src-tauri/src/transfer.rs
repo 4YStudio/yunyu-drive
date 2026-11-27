@@ -1180,6 +1180,19 @@ impl TransferManager {
         // from the length made the bar show the full size and then drop back
         // the moment the engine reported the truth.
         let start = crate::engine::plan_bytes(&part_path);
+        // Resume decisions are invisible from the outside: a task that starts
+        // over looks exactly like one that continues until the byte counter
+        // moves. One line here answers "did it find the partial" for a bug
+        // report without turning on any debug build.
+        crate::ylog!(
+            "download: {} | size={} | part={} exists={} | plan={} | final_exists={}",
+            job.name,
+            job.size,
+            part_path.display(),
+            part_path.exists(),
+            start,
+            natural.exists()
+        );
 
         let task = TransferTask {
             id: id.clone(),
@@ -1911,6 +1924,12 @@ impl TransferManager {
         // next. Walk files that are not in this set wait in `held` until every
         // unfinished file has been picked up again.
         let mut resuming = pending_partials(&root).await;
+        crate::ylog!(
+            "folder: {} | cached={} | partials={}",
+            folder_name,
+            total,
+            resuming.len()
+        );
         let mut front: std::collections::VecDeque<FolderFile> = std::collections::VecDeque::new();
         let mut held: std::collections::VecDeque<FolderFile> = std::collections::VecDeque::new();
         let mut live: Vec<(String, String)> = Vec::new();
@@ -1929,6 +1948,16 @@ impl TransferManager {
                 front.append(&mut held);
             }
             if !walking && live.is_empty() && front.is_empty() {
+                // Files parked behind the partial queue would otherwise be
+                // dropped when the walk never reports the file that owns a
+                // leftover `.part` (renamed on the drive, or a stale partial
+                // from another folder). Release them instead of finishing the
+                // folder with half its files never started.
+                if !held.is_empty() {
+                    resuming.clear();
+                    front.append(&mut held);
+                    continue;
+                }
                 break;
             }
             if !self.folder_is_current(&id, generation).await {
