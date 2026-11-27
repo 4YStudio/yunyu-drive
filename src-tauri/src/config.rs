@@ -24,6 +24,12 @@ pub struct Settings {
     /// Upload speed cap in KiB/s; 0 means unlimited.
     #[serde(default)]
     pub speed_limit_upload_kbps: u64,
+    /// Per-drive overrides, keyed by provider id. Anything left empty here
+    /// follows the app-wide defaults above — which is the right default: a
+    /// vendor throttle is per vendor, so one drive's 512 KiB/s must not slow
+    /// the other six down.
+    #[serde(default)]
+    pub drive_limits: std::collections::HashMap<String, DriveLimits>,
     pub confirm_delete: bool,
     pub api_base_url: String,
     pub show_hidden: bool,
@@ -41,6 +47,22 @@ pub struct Settings {
     pub notify_mode: String,
 }
 
+/// What one drive may use at once. Every field is optional: an unset value
+/// falls back to the corresponding setting, so users only fill in the drive
+/// that needs something special.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DriveLimits {
+    /// Simultaneous downloads for this drive (1..=16).
+    pub download_jobs: Option<u32>,
+    /// Simultaneous uploads for this drive.
+    pub upload_jobs: Option<u32>,
+    /// Download cap in KiB/s; `Some(0)` means unlimited.
+    pub download_cap_kbps: Option<u64>,
+    /// Upload cap in KiB/s; `Some(0)` means unlimited.
+    pub upload_cap_kbps: Option<u64>,
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -50,6 +72,7 @@ impl Default for Settings {
             concurrent_uploads: 2,
             speed_limit_kbps: 0,
             speed_limit_upload_kbps: 0,
+            drive_limits: std::collections::HashMap::new(),
             confirm_delete: true,
             api_base_url: "https://drive.quark.cn".to_string(),
             show_hidden: false,

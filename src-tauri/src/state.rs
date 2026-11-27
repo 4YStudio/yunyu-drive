@@ -72,6 +72,7 @@ impl AppState {
         );
         crate::transfer::set_speed_limit(settings.speed_limit_kbps);
         crate::transfer::set_upload_speed_limit(settings.speed_limit_upload_kbps);
+        crate::transfer::set_drive_limits(drive_limits(&settings));
         Ok(Arc::new(Self {
             paths,
             close_to_tray: AtomicBool::new(settings.close_to_tray),
@@ -261,6 +262,33 @@ impl AppState {
         self.transfers.set_upload_limit(next.concurrent_uploads);
         crate::transfer::set_speed_limit(next.speed_limit_kbps);
         crate::transfer::set_upload_speed_limit(next.speed_limit_upload_kbps);
+        crate::transfer::set_drive_limits(drive_limits(&next));
         Ok(next)
     }
+}
+
+/// Turns the stored per-drive settings into what the transfer manager reads.
+/// Empty values stay zero/`None`, which means "follow the app-wide default".
+fn drive_limits(
+    settings: &crate::config::Settings,
+) -> std::collections::HashMap<String, crate::transfer::DriveLimit> {
+    settings
+        .drive_limits
+        .iter()
+        .map(|(id, own)| {
+            let limit = crate::transfer::DriveLimit {
+                downloads: own
+                    .download_jobs
+                    .map(crate::transfer::normalize_limit)
+                    .unwrap_or(0),
+                uploads: own
+                    .upload_jobs
+                    .map(crate::transfer::normalize_limit)
+                    .unwrap_or(0),
+                download_cap: own.download_cap_kbps,
+                upload_cap: own.upload_cap_kbps,
+            };
+            (id.clone(), limit)
+        })
+        .collect()
 }

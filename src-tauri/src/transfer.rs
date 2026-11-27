@@ -310,12 +310,11 @@ pub struct TransferManager {
     /// same files and count every byte twice.
     folder_runs: Mutex<HashMap<String, u64>>,
     counter: AtomicU64,
-    /// Downloads currently holding a worker slot.
-    active_downloads: std::sync::Mutex<usize>,
-    /// Uploads currently holding a worker slot. Kept apart from downloads: one
-    /// big upload should not stall a download, and the two have separate
-    /// settings.
-    active_uploads: std::sync::Mutex<usize>,
+    /// Worker slots in use, per drive. Counted per drive on purpose: the limits
+    /// exist to stay under *one vendor's* throttling, so a queue of downloads
+    /// from drive A must not hold back drive B.
+    active_downloads: std::sync::Mutex<HashMap<String, usize>>,
+    active_uploads: std::sync::Mutex<HashMap<String, usize>>,
     /// Simultaneous downloads (`settings.concurrent_transfers`).
     limit_downloads: AtomicU64,
     /// Simultaneous uploads (`settings.concurrent_uploads`).
@@ -405,6 +404,7 @@ pub(crate) async fn throttle(started: Instant, written: u64) {
 struct SlotGuard {
     manager: Arc<TransferManager>,
     upload: bool,
+    provider: String,
 }
 
 impl Drop for SlotGuard {
@@ -415,10 +415,76 @@ impl Drop for SlotGuard {
             &self.manager.active_downloads
         };
         if let Ok(mut active) = counter.lock() {
-            *active = active.saturating_sub(1);
+            let left = active.get(&self.provider).copied().unwrap_or(0);
+            if left <= 1 {
+                active.remove(&self.provider);
+            } else {
+                active.insert(self.provider.clone(), left - 1);
+            }
         }
         self.manager.notify.notify_waiters();
     }
+}
+
+/// What one drive may use at once (`settings.driveLimits`). Zero means "use the
+/// app-wide default", so an untouched drive keeps following the global value.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DriveLimit {
+    /// Slot counts; 0 follows the app-wide default.
+    pub downloads: u64,
+    pub uploads: u64,
+    /// Speed caps in KiB/s. `None` follows the global one, `Some(0)` means this
+    /// drive is explicitly unlimited.
+    pub download_cap: Option<u64>,
+    pub upload_cap: Option<u64>,
+}
+
+static DRIVE_LIMITS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, DriveLimit>>> =
+    std::sync::OnceLock::new();
+
+fn drive_limits() -> &'static std::sync::Mutex<HashMap<String, DriveLimit>> {
+    DRIVE_LIMITS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Installs the per-drive overrides. Called from `update_settings`; queued jobs
+/// wake up because the slot waiters are notified afterwards.
+pub fn set_drive_limits(limits: HashMap<String, DriveLimit>) {
+    match drive_limits().lock() {
+        Ok(mut slot) => *slot = limits,
+        Err(poisoned) => *poisoned.into_inner() = limits,
+    }
+}
+
+pub fn drive_limit(provider: &str) -> DriveLimit {
+    match drive_limits().lock() {
+        Ok(slot) => slot.get(provider).copied().unwrap_or_default(),
+        Err(poisoned) => poisoned
+            .into_inner()
+            .get(provider)
+            .copied()
+            .unwrap_or_default(),
+    }
+}
+
+/// Slot count for one drive: its own override, else `fallback`.
+fn drive_slots(provider: &str, upload: bool, fallback: u64) -> u64 {
+    let own = drive_limit(provider);
+    let value = if upload { own.uploads } else { own.downloads };
+    if value == 0 { fallback } else { value }
+}
+
+/// Speed cap for one drive in bytes/s, if it overrides the global one.
+pub fn drive_cap(provider: &str, upload: bool) -> Option<u64> {
+    let own = drive_limit(provider);
+    let kbps = if upload { own.upload_cap } else { own.download_cap };
+    kbps.map(|kbps| kbps * 1024)
+}
+
+/// Per-task cap: the individual limit wins, then the drive's, then the global.
+fn task_cap(task: &TransferTask, upload: bool) -> Option<u64> {
+    task.limit_kbps
+        .map(|kbps| u64::from(kbps) * 1024)
+        .or_else(|| drive_cap(&task.provider, upload))
 }
 
 /// Parameters for starting a download task.
@@ -493,8 +559,8 @@ impl TransferManager {
             cancels: Mutex::new(HashMap::new()),
             folder_runs: Mutex::new(HashMap::new()),
             counter: AtomicU64::new(0),
-            active_downloads: std::sync::Mutex::new(0),
-            active_uploads: std::sync::Mutex::new(0),
+            active_downloads: std::sync::Mutex::new(HashMap::new()),
+            active_uploads: std::sync::Mutex::new(HashMap::new()),
             limit_downloads: AtomicU64::new(normalize_limit(downloads)),
             limit_uploads: AtomicU64::new(normalize_limit(uploads)),
             notify: Notify::new(),
@@ -733,8 +799,8 @@ impl TransferManager {
     }
 
     /// Waits until a worker slot is free. Returns `None` when cancelled while queued.
-    async fn acquire(self: &Arc<Self>, token: &CancellationToken) -> Option<SlotGuard> {
-        self.acquire_priority(token, false, false).await
+    async fn acquire(self: &Arc<Self>, token: &CancellationToken, provider: &str) -> Option<SlotGuard> {
+        self.acquire_priority(token, false, false, provider).await
     }
 
     /// `priority` is the "置顶" case: a pinned job may take one slot beyond the
@@ -745,6 +811,7 @@ impl TransferManager {
         token: &CancellationToken,
         priority: bool,
         upload: bool,
+        provider: &str,
     ) -> Option<SlotGuard> {
         loop {
             if token.is_cancelled() {
@@ -756,17 +823,19 @@ impl TransferManager {
                 } else {
                     (&self.active_downloads, &self.limit_downloads)
                 };
+                let limit = drive_slots(provider, upload, configured.load(Ordering::Relaxed));
                 let mut active = match counter.lock() {
                     Ok(guard) => guard,
                     Err(poisoned) => poisoned.into_inner(),
                 };
-                let limit = configured.load(Ordering::Relaxed);
+                let running = active.get(provider).copied().unwrap_or(0) as u64;
                 let ceiling = if priority { limit + 1 } else { limit };
-                if (*active as u64) < ceiling {
-                    *active += 1;
+                if running < ceiling {
+                    active.insert(provider.to_string(), running as usize + 1);
                     return Some(SlotGuard {
                         manager: Arc::clone(self),
                         upload,
+                        provider: provider.to_string(),
                     });
                 }
             }
@@ -2252,10 +2321,14 @@ impl TransferManager {
         let token = CancellationToken::new();
         self.cancels.lock().await.insert(id.clone(), token.clone());
 
+        let provider = task.provider.clone();
         let manager = Arc::clone(self);
         let handle = app.clone();
         tokio::spawn(async move {
-            let Some(_slot) = manager.acquire_priority(&token, pinned, false).await else {
+            let Some(_slot) = manager
+                .acquire_priority(&token, pinned, false, &provider)
+                .await
+            else {
                 manager.cancels.lock().await.remove(&id);
                 return;
             };
@@ -2324,7 +2397,7 @@ impl TransferManager {
                             done.clone(),
                             token.clone(),
                             Some(Arc::clone(&stats)),
-                            task.limit_kbps.map(|kbps| u64::from(kbps) * 1024),
+                            task_cap(&task, false),
                         )
                         .await
                     }
@@ -2339,7 +2412,7 @@ impl TransferManager {
                             token.clone(),
                             0,
                             Some(Arc::clone(&stats)),
-                            task.limit_kbps.map(|kbps| u64::from(kbps) * 1024),
+                            task_cap(&task, false),
                         )
                         .await
                     }
@@ -2495,15 +2568,19 @@ impl TransferManager {
         let pinned = task.pinned;
         // Read once: a cap changed while the file is going up applies on the
         // next run, which matches what the row shows afterwards.
-        let cap = task.limit_kbps.map(|kbps| u64::from(kbps) * 1024);
+        let cap = task_cap(&task, true);
 
         let token = CancellationToken::new();
         self.cancels.lock().await.insert(id.clone(), token.clone());
 
+        let provider = task.provider.clone();
         let manager = Arc::clone(self);
         let handle = app.clone();
         tokio::spawn(async move {
-            let Some(_slot) = manager.acquire_priority(&token, pinned, true).await else {
+            let Some(_slot) = manager
+                .acquire_priority(&token, pinned, true, &provider)
+                .await
+            else {
                 manager.cancels.lock().await.remove(&id);
                 return;
             };
@@ -2532,6 +2609,7 @@ impl TransferManager {
                 inner: sink.clone(),
                 started: Instant::now(),
                 cap,
+                provider: provider.clone(),
             });
             // Providers report `"uploading"` once the local file is prepared and
             // bytes start moving. Without this the task stayed on `"hashing"`
@@ -2749,12 +2827,14 @@ impl TransferManager {
         job: CrossJob,
         total: u64,
     ) {
+        // Cross-drive work counts against the *source* drive's slots.
+        let provider = from.id().as_str().to_string();
         let manager = Arc::clone(self);
         let handle = app.clone();
         tokio::spawn(async move {
             let token = CancellationToken::new();
             manager.cancels.lock().await.insert(id.clone(), token.clone());
-            let Some(_slot) = manager.acquire(&token).await else {
+            let Some(_slot) = manager.acquire(&token, &provider).await else {
                 manager.cancels.lock().await.remove(&id);
                 return;
             };
@@ -3465,14 +3545,17 @@ pub fn throttled_sink(done: Arc<AtomicU64>) -> Arc<dyn crate::providers::UploadS
         inner: Arc::new(crate::providers::CounterSink::new(done)),
         started: Instant::now(),
         cap: None,
+        provider: "probe".to_string(),
     })
 }
 
 struct ThrottledSink {
     inner: Arc<crate::providers::CounterSink>,
     started: Instant,
-    /// Per-task cap (bytes/s). `None` uses the global setting.
+    /// Per-task cap (bytes/s). `None` uses the drive's cap, else the global one.
     cap: Option<u64>,
+    /// Which drive this upload belongs to, for its own cap.
+    provider: String,
 }
 
 impl UploadSink for ThrottledSink {
@@ -3481,12 +3564,17 @@ impl UploadSink for ThrottledSink {
     }
 
     fn progress(&self, bytes: u64) {
+        // The drive's own cap replaces the global one (a vendor throttle is per
+        // vendor); the per-task limit still wins over both.
+        let global = match drive_cap(&self.provider, true) {
+            Some(own) => own,
+            None => upload_speed_limit_bytes(),
+        };
         let cap = match self.cap {
             Some(own) => {
-                let global = upload_speed_limit_bytes();
                 if global == 0 { own } else { global.min(own) }
             }
-            None => upload_speed_limit_bytes(),
+            None => global,
         };
         if cap > 0 && bytes > 0 {
             let budget = Duration::from_secs_f64(bytes as f64 / cap as f64);
@@ -4364,7 +4452,7 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(name)
 }
 
-fn normalize_limit(value: u32) -> u64 {
+pub(crate) fn normalize_limit(value: u32) -> u64 {
     u64::from(value.clamp(1, 16))
 }
 
@@ -5309,7 +5397,7 @@ mod live_concurrency_probe {
             let size = *size;
             let dir = dir.clone();
             handles.push(tokio::spawn(async move {
-                let slot = match manager.acquire(&token).await {
+                let slot = match manager.acquire(&token, "probe").await {
                     Some(slot) => slot,
                     None => {
                         return FileOutcome {
@@ -6563,5 +6651,113 @@ mod speed_hold_tests {
             hold.apply(0.0, start + Duration::from_millis(100), grace),
             0.0
         );
+    }
+}
+
+#[cfg(test)]
+mod drive_slots_tests {
+    use super::*;
+
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn blank(provider: &str) -> TransferTask {
+        TransferTask {
+            id: "t1".to_string(),
+            kind: "download".to_string(),
+            name: "a.bin".to_string(),
+            fid: None,
+            local_path: "/tmp/a.bin".to_string(),
+            remote_dir_fid: None,
+            size: 1,
+            transferred: 0,
+            speed: 0.0,
+            status: "queued".to_string(),
+            error: None,
+            created_at: 1,
+            updated_at: 1,
+            rapid: false,
+            prepared: 0,
+            connections: 0,
+            segments: 0,
+            segments_done: 0,
+            part_path: None,
+            share: None,
+            provider: provider.to_string(),
+            cross: None,
+            parent: None,
+            hidden: false,
+            listing: false,
+            children_total: 0,
+            children_done: 0,
+            children_failed: 0,
+            attempts: 0,
+            retry_at: None,
+            pinned: false,
+            limit_kbps: None,
+            folder: None,
+            upload_dir: None,
+        }
+    }
+
+    fn limits(entries: &[(&str, u64, u64, Option<u64>)]) -> HashMap<String, DriveLimit> {
+        entries
+            .iter()
+            .map(|(id, downloads, uploads, cap)| {
+                (
+                    (*id).to_string(),
+                    DriveLimit {
+                        downloads: *downloads,
+                        uploads: *uploads,
+                        download_cap: *cap,
+                        upload_cap: None,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    // The guard is held across awaits on purpose: the limits are process-wide,
+    // so the tests must not interleave.
+    #[allow(clippy::await_holding_lock)]
+    async fn one_drive_cannot_eat_another_drives_slots() {
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_drive_limits(limits(&[("slow", 1, 1, None)]));
+        let manager = TransferManager::new(3, 3, None);
+
+        // The first slot on "slow" is free; the second has to wait for it.
+        let first = manager.acquire(&CancellationToken::new(), "slow").await;
+        assert!(first.is_some());
+        let blocked =
+            tokio::time::timeout(Duration::from_millis(150), manager.acquire(&CancellationToken::new(), "slow"))
+                .await;
+        assert!(blocked.is_err(), "a second slot on a 1-slot drive must wait");
+
+        // A different drive keeps its own budget while "slow" is saturated.
+        let other = tokio::time::timeout(
+            Duration::from_millis(150),
+            manager.acquire(&CancellationToken::new(), "fast"),
+        )
+        .await;
+        assert!(other.is_ok_and(|slot| slot.is_some()), "other drives are independent");
+
+        drop(first);
+        set_drive_limits(HashMap::new());
+    }
+
+    #[test]
+    fn a_drive_cap_overrides_the_global_one_but_a_task_cap_wins() {
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_drive_limits(limits(&[("quark", 0, 0, Some(512))]));
+        assert_eq!(drive_cap("quark", false), Some(512 * 1024));
+        assert_eq!(drive_cap("quark", true), None, "uploads stay on the default");
+        assert_eq!(drive_cap("aliyun", false), None, "unlisted drives keep the default");
+
+        let mut task = blank("quark");
+        assert_eq!(task_cap(&task, false), Some(512 * 1024));
+        task.limit_kbps = Some(64);
+        assert_eq!(task_cap(&task, false), Some(64 * 1024), "the task limit wins");
+
+        set_drive_limits(HashMap::new());
     }
 }

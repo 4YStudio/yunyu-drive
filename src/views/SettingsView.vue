@@ -7,7 +7,13 @@ import Switch from "@/components/Switch.vue";
 import Segmented from "@/components/Segmented.vue";
 import { api } from "@/lib/backend";
 import { BRAND } from "@/lib/brand";
-import { PROVIDERS, type AppInfo, type ProviderId, type Settings } from "@/lib/types";
+import {
+  PROVIDERS,
+  type AppInfo,
+  type DriveLimits,
+  type ProviderId,
+  type Settings,
+} from "@/lib/types";
 import { errText, formatSize } from "@/lib/format";
 import {
   app,
@@ -73,6 +79,72 @@ watch(
   },
   { deep: true },
 );
+
+/* ---------------------------------------------------- per-drive overrides */
+
+/**
+ * Which values one drive may write. Empty means "follow the default above", so
+ * the list reads as an override table instead of seven copies of the same form.
+ */
+const JOB_CHOICES = [1, 2, 3, 4, 6, 8, 16];
+const CAP_CHOICES = [
+  { value: "0", label: "不限速" },
+  { value: "512", label: "512 KB/s" },
+  { value: "2048", label: "2 MB/s" },
+  { value: "5120", label: "5 MB/s" },
+  { value: "10240", label: "10 MB/s" },
+  { value: "20480", label: "20 MB/s" },
+];
+
+function ownLimit(id: ProviderId): DriveLimits {
+  return draft.value?.driveLimits?.[id] ?? {};
+}
+
+function jobValue(id: ProviderId, field: "downloadJobs" | "uploadJobs"): string {
+  const value = ownLimit(id)[field];
+  return value === null || value === undefined ? "" : String(value);
+}
+
+function capValue(
+  id: ProviderId,
+  field: "downloadCapKbps" | "uploadCapKbps",
+): string {
+  const value = ownLimit(id)[field];
+  return value === null || value === undefined ? "" : String(value);
+}
+
+function writeLimit(id: ProviderId, patch: DriveLimits) {
+  const current = draft.value;
+  if (!current) return;
+  const map = { ...(current.driveLimits ?? {}) };
+  map[id] = { ...(map[id] ?? {}), ...patch };
+  // An empty select clears the override instead of storing null, so the drive
+  // goes back to following the app-wide number.
+  const own = map[id];
+  (Object.keys(patch) as (keyof DriveLimits)[]).forEach((key) => {
+    if (own[key] === null || own[key] === undefined) delete own[key];
+  });
+  if (Object.keys(own).length === 0) delete map[id];
+  current.driveLimits = map;
+}
+
+function pickDriveJobs(
+  id: ProviderId,
+  field: "downloadJobs" | "uploadJobs",
+  event: Event,
+) {
+  const raw = (event.target as HTMLSelectElement).value;
+  writeLimit(id, { [field]: raw === "" ? null : Number(raw) });
+}
+
+function pickDriveCap(
+  id: ProviderId,
+  field: "downloadCapKbps" | "uploadCapKbps",
+  event: Event,
+) {
+  const raw = (event.target as HTMLSelectElement).value;
+  writeLimit(id, { [field]: raw === "" ? null : Number(raw) });
+}
 
 /* ------------------------------------------------------- numbers & speeds */
 
@@ -385,7 +457,8 @@ onMounted(async () => {
               <div class="row-copy">
                 <span class="row-label">同时下载数</span>
                 <span class="row-hint">
-                  超出的任务排队，完成一个后自动开始下一个。文件夹里的文件共用这个名额。
+                  默认值：没有单独设置的网盘都用它。超出的任务排队，完成一个后自动开始下一个，
+                  文件夹里的文件共用这个名额；想给某个盘单独收紧，用「网盘 → 网盘专用限制」。
                 </span>
               </div>
               <div class="field">
@@ -466,7 +539,8 @@ onMounted(async () => {
               <div class="row-copy">
                 <span class="row-label">同时上传数</span>
                 <span class="row-hint">
-                  和下载分开计数：上传再多也不会占掉下载的名额。文件夹上传按文件逐个占用。
+                  默认值：没有单独设置的网盘都用它。和下载分开计数，上传再多也不会占掉下载的名额，
+                  文件夹上传按文件逐个占用。
                 </span>
               </div>
               <div class="field">
@@ -635,6 +709,63 @@ onMounted(async () => {
                 <span class="row-hint">只有夸克网盘使用这一项，其它网盘用的是官方地址</span>
               </div>
               <input v-model="draft.apiBaseUrl" class="input api-input" spellcheck="false" />
+            </div>
+          </div>
+
+          <h2 class="group-title group-title--spaced">网盘专用限制</h2>
+          <div class="card">
+            <p class="limit-note">
+              并发和限速都按网盘各算各的：厂商的封控是针对自家接口的，所以给一个盘收紧
+              只会影响它自己，别的盘照常跑。留「跟随默认」就用上面「下载」「上传」里的全局值。
+            </p>
+            <div class="limit-grid">
+              <span class="limit-head">网盘</span>
+              <span class="limit-head">下载并发</span>
+              <span class="limit-head">上传并发</span>
+              <span class="limit-head">下载限速</span>
+              <span class="limit-head">上传限速</span>
+              <template v-for="p in PROVIDERS" :key="p.id">
+                <span class="limit-name">
+                  <img class="limit-logo" :src="p.logo" :alt="p.name" width="18" height="18" />
+                  {{ p.name }}
+                </span>
+                <select
+                  class="select"
+                  :value="jobValue(p.id, 'downloadJobs')"
+                  @change="pickDriveJobs(p.id, 'downloadJobs', $event)"
+                >
+                  <option value="">跟随默认</option>
+                  <option v-for="n in JOB_CHOICES" :key="n" :value="String(n)">{{ n }}</option>
+                </select>
+                <select
+                  class="select"
+                  :value="jobValue(p.id, 'uploadJobs')"
+                  @change="pickDriveJobs(p.id, 'uploadJobs', $event)"
+                >
+                  <option value="">跟随默认</option>
+                  <option v-for="n in JOB_CHOICES" :key="n" :value="String(n)">{{ n }}</option>
+                </select>
+                <select
+                  class="select"
+                  :value="capValue(p.id, 'downloadCapKbps')"
+                  @change="pickDriveCap(p.id, 'downloadCapKbps', $event)"
+                >
+                  <option value="">跟随默认</option>
+                  <option v-for="c in CAP_CHOICES" :key="c.value" :value="c.value">
+                    {{ c.label }}
+                  </option>
+                </select>
+                <select
+                  class="select"
+                  :value="capValue(p.id, 'uploadCapKbps')"
+                  @change="pickDriveCap(p.id, 'uploadCapKbps', $event)"
+                >
+                  <option value="">跟随默认</option>
+                  <option v-for="c in CAP_CHOICES" :key="c.value" :value="c.value">
+                    {{ c.label }}
+                  </option>
+                </select>
+              </template>
             </div>
           </div>
 
@@ -928,6 +1059,56 @@ onMounted(async () => {
 .select:focus {
   outline: none;
   border-color: var(--text-3);
+}
+
+/* Per-drive overrides read as a table: seven rows, four choices each. */
+.limit-note {
+  margin: 8px 0 4px;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--text-3);
+  max-width: 62ch;
+}
+.limit-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) repeat(4, minmax(0, 1fr));
+  gap: 7px 10px;
+  align-items: center;
+  padding: 8px 0 10px;
+}
+.limit-head {
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+.limit-name {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.4px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.limit-logo {
+  flex: none;
+  border-radius: 5px;
+}
+.limit-grid .select {
+  min-width: 0;
+  width: 100%;
+  height: 27px;
+  font-size: 11.5px;
+}
+@media (max-width: 760px) {
+  .limit-grid {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+  .limit-head {
+    display: none;
+  }
 }
 .num {
   display: inline-flex;

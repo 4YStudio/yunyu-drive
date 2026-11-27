@@ -99,22 +99,7 @@ const TAIL_MIN_BYTES: u64 = 128 * 1024;
 /// opening 512 connections ask for 1536 and the drive throttles all of them.
 /// Knowing the sibling sizes lets each file take a share proportional to what
 /// it still has to fetch.
-static ACTIVE: std::sync::Mutex<Vec<(&'static str, u64, u64, usize)>> =
-    std::sync::Mutex::new(Vec::new());
-
-/// Connections the whole app may hold at once, across every drive.
-///
-/// Per-drive ceilings add up: 天翼 128 plus 夸克 512 plus 阿里 64 is 704 sockets,
-/// and each drive starts throttling the moment its own share is that large —
-/// which is why running several drives at once felt slower than one, not
-/// faster. The sum is what a consumer line and a shared NAT actually support;
-/// every drive gets a slice of it, and the slice is handed back when a file
-/// finishes.
-const GLOBAL_CONNECTIONS: usize = 96;
-
-/// Never squeeze a download below this: four connections still beat one, and a
-/// file that gets nothing would stall the whole list.
-const MIN_CONNECTIONS: usize = 4;
+static ACTIVE: std::sync::Mutex<Vec<(&'static str, u64, u64)>> = std::sync::Mutex::new(Vec::new());
 
 /// The budget bucket a provider draws from.
 ///
@@ -139,27 +124,19 @@ fn enter(provider: &str, size: u64, profile: budget::Profile) -> (u64, usize) {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    let id = active.iter().map(|(_, _, id, _)| *id).max().unwrap_or(0) + 1;
+    let id = active.iter().map(|(_, _, id)| *id).max().unwrap_or(0) + 1;
     // The id doubles as the ordering key, so keep it on the entry.
     let key = bucket(provider);
-    active.push((key, size, id, 0));
+    active.push((key, size, id));
     let sizes: Vec<u64> = active
         .iter()
-        .filter(|(entry_key, _, _, _)| *entry_key == key)
-        .map(|(_, size, _, _)| *size)
+        .filter(|(entry_key, _, _)| *entry_key == key)
+        .map(|(_, size, _)| *size)
         .collect();
     let index = sizes.len() - 1;
-    let want = budget::share(profile, &sizes, index);
-    let used: usize = active.iter().map(|(_, _, _, conns)| *conns).sum();
-    let room = GLOBAL_CONNECTIONS.saturating_sub(used);
-    let connections = want.min(room).max(MIN_CONNECTIONS);
-    if let Some(entry) = active
-        .iter_mut()
-        .find(|(entry_key, _, entry_id, _)| *entry_key == key && *entry_id == id)
-    {
-        entry.3 = connections;
-    }
-    (id, connections)
+    // Budgets are per drive on purpose: every vendor throttles its own account,
+    // so a 天翼 download must not be slowed down because a 夸克 one is running.
+    (id, budget::share(profile, &sizes, index))
 }
 
 /// Removes a file from the registry.
@@ -169,7 +146,7 @@ fn leave(provider: &str, id: u64) {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    active.retain(|(entry_key, _, entry_id, _)| !(*entry_key == key && *entry_id == id));
+    active.retain(|(entry_key, _, entry_id)| !(*entry_key == key && *entry_id == id));
 }
 
 /// Removes the resume sidecar next to `part`, if any.
@@ -1114,23 +1091,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The registry is process-wide, so tests that assert exact numbers have to
-    /// hold this or a parallel test's entry eats their budget.
-    static REGISTRY: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn the_connection_registry_balances_and_releases() {
-        let _guard = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
         let profile = budget::Profile::QUARK;
         let big = 1024 * 1024 * 1024u64;
         let small = 64 * 1024 * 1024u64;
 
         // Alone, a file takes its budget, but never more than the app-wide cap.
         let (a, alone) = enter("quark", big, profile);
-        assert_eq!(
-            alone,
-            profile.connections_for(big).min(GLOBAL_CONNECTIONS)
-        );
+        assert_eq!(alone, profile.connections_for(big));
         leave("quark", a);
 
         // Two files share it, and the larger one gets the larger share.
@@ -1144,25 +1113,18 @@ mod tests {
         // After both leave, a new file gets the whole budget again — a leaked
         // entry would permanently shrink it.
         let (c, again) = enter("quark", big, profile);
-        assert_eq!(
-            again,
-            profile.connections_for(big).min(GLOBAL_CONNECTIONS)
-        );
+        assert_eq!(again, profile.connections_for(big));
         leave("quark", c);
     }
 
     #[test]
-    fn another_drives_files_share_the_app_wide_cap() {
-        let _guard = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    fn another_drives_files_do_not_share_the_budget() {
         let profile = budget::Profile::QUARK;
         let size = 1024 * 1024 * 1024u64;
-        let (a, quark_share) = enter("quark", size, profile);
-        // A second drive does not split the first drive's budget, but the sum
-        // still has to fit the cap: that is what makes several drives in
-        // parallel as fast as one instead of slower.
+        let (a, _) = enter("quark", size, profile);
+        // Aliyun has its own per-IP budget, so a Quark download must not shrink it.
         let (b, aliyun_share) = enter("aliyun", size, profile);
-        assert!(aliyun_share >= MIN_CONNECTIONS);
-        assert!(quark_share + aliyun_share <= GLOBAL_CONNECTIONS + MIN_CONNECTIONS);
+        assert_eq!(aliyun_share, profile.connections_for(size));
         leave("quark", a);
         leave("aliyun", b);
     }

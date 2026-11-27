@@ -211,6 +211,21 @@ export interface TransferTask {
   } | null;
 }
 
+/**
+ * What one drive may use at once. Every field is optional: leaving one out
+ * follows the app-wide setting, which is why the drive list can stay short.
+ */
+export interface DriveLimits {
+  /** Simultaneous downloads for this drive (1..16). */
+  downloadJobs?: number | null;
+  /** Simultaneous uploads for this drive. */
+  uploadJobs?: number | null;
+  /** Download cap in KiB/s; 0 means unlimited for this drive. */
+  downloadCapKbps?: number | null;
+  /** Upload cap in KiB/s; 0 means unlimited for this drive. */
+  uploadCapKbps?: number | null;
+}
+
 export interface Settings {
   downloadDir: string;
   uploadConflict: string;
@@ -222,6 +237,8 @@ export interface Settings {
   speedLimitKbps: number;
   /** Upload speed cap in KiB/s; 0 means unlimited. */
   speedLimitUploadKbps: number;
+  /** Per-drive overrides, keyed by provider id. */
+  driveLimits: Partial<Record<ProviderId, DriveLimits>>;
   confirmDelete: boolean;
   apiBaseUrl: string;
   showHidden: boolean;

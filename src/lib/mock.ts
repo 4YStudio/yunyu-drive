@@ -151,6 +151,7 @@ let settings: Settings = {
   concurrentUploads: 2,
   speedLimitKbps: 0,
   speedLimitUploadKbps: 0,
+  driveLimits: {},
   confirmDelete: true,
   apiBaseUrl: "https://drive.quark.cn",
   showHidden: false,
