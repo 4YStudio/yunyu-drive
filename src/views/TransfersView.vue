@@ -555,11 +555,43 @@ async function loadChildren() {
   }
 }
 
-/** Only the files actually being fetched: the waiting ones would be a queue
- *  of thousands and say nothing about what the folder is doing right now. */
-const activeKids = computed(() =>
-  children.value.filter((kid) => kid.status === "running" || kid.status === "hashing"),
+/** The files worth showing: the ones being fetched now and the ones that gave
+ *  up, so a failure can be pointed at instead of only counted. Waiting files
+ *  would be a queue of thousands and say nothing about the current work. */
+const activeKids = computed(() => {
+  const shown = children.value.filter((kid) =>
+    ["running", "hashing", "failed", "canceled"].includes(kid.status),
+  );
+  const rank = (kid: TransferTask) =>
+    kid.status === "failed" || kid.status === "canceled" ? 1 : 0;
+  return shown.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
+});
+
+const failedKids = computed(() =>
+  activeKids.value.filter((kid) => kid.status === "failed" || kid.status === "canceled"),
 );
+
+/** Skip one file: its task is cancelled, the folder keeps going. */
+async function skipKid(kid: TransferTask) {
+  try {
+    await api.transferCancel(kid.id);
+    toast(`已跳过「${kid.name}」`, "success");
+    await loadChildren();
+  } catch (err) {
+    toast(errText(err), "error");
+  }
+}
+
+/** Ask the folder to fetch one failed file again. */
+async function retryKid(kid: TransferTask) {
+  try {
+    await api.transferRetry(kid.id);
+    toast("正在重新下载这个文件", "success");
+    await loadChildren();
+  } catch (err) {
+    toast(errText(err), "error");
+  }
+}
 
 function stopChildren() {
   if (childTimer !== undefined) clearInterval(childTimer);
@@ -920,19 +952,52 @@ onActivated(() => {
                     : "没有正在下载的文件"
               }}
             </p>
-            <div v-for="kid in activeKids" :key="kid.id" class="kid">
+            <p v-else-if="failedKids.length > 0" class="kids-summary">
+              {{ failedKids.length }} 个文件没完成，可以逐个重试或跳过
+            </p>
+            <div
+              v-for="kid in activeKids"
+              :key="kid.id"
+              class="kid"
+              :class="{ 'kid--bad': kid.status === 'failed' || kid.status === 'canceled' }"
+            >
               <div class="kid-head">
                 <span class="kid-name truncate" :title="kid.name">{{ kid.name }}</span>
                 <span class="kid-size mono">
-                  {{ formatSize(kid.transferred) }} / {{ formatSize(kid.size) }}
+                  {{
+                    kid.status === "failed" || kid.status === "canceled"
+                      ? formatSize(kid.transferred)
+                      : `${formatSize(kid.transferred)} / ${formatSize(kid.size)}`
+                  }}
                 </span>
+                <button
+                  v-if="kid.status === 'running' || kid.status === 'hashing'"
+                  class="kid-act"
+                  type="button"
+                  title="跳过这个文件，不再下载它"
+                  @click.stop="skipKid(kid)"
+                >
+                  跳过
+                </button>
+                <button
+                  v-else
+                  class="kid-act kid-act--retry"
+                  type="button"
+                  title="重新下载这个文件"
+                  @click.stop="retryKid(kid)"
+                >
+                  重试
+                </button>
               </div>
-              <div class="kid-bar">
+              <div v-if="kid.status !== 'failed' && kid.status !== 'canceled'" class="kid-bar">
                 <div
                   class="kid-bar-fill"
                   :style="{ width: `${kid.size ? Math.min(100, (kid.transferred / kid.size) * 100) : 0}%` }"
                 />
               </div>
+              <p v-else class="kid-error">
+                {{ kid.status === "canceled" ? "已跳过这个文件" : taskErrorText(kid.error ?? "") }}
+              </p>
             </div>
           </div>
         </motion.article>
@@ -1506,6 +1571,42 @@ onActivated(() => {
   text-align: right;
   color: var(--text-3);
   font-size: 11px;
+  white-space: nowrap;
+}
+.kids-summary {
+  margin: 0 0 2px;
+  color: var(--text-3);
+  font-size: 11.4px;
+}
+.kid--bad .kid-name {
+  color: var(--text);
+}
+.kid-act {
+  flex: none;
+  padding: 1px 7px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 1.5;
+  cursor: pointer;
+  transition: color 0.16s ease, border-color 0.16s ease;
+}
+.kid-act:hover {
+  color: var(--text);
+  border-color: var(--text-3);
+}
+.kid-act--retry {
+  color: var(--text-2);
+}
+.kid-error {
+  margin: 0;
+  padding-left: 2px;
+  color: var(--text-3);
+  font-size: 11px;
+  line-height: 1.5;
+  word-break: break-all;
 }
 
 .rm-text {

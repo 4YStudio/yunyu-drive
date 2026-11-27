@@ -1719,6 +1719,21 @@ impl TransferManager {
         })
         .await;
 
+        // A resumed folder starts from a clean slate: children left over from
+        // the previous run (failed ones the user may have already retried,
+        // whatever) would otherwise pile up in the expanded list.
+        {
+            let mut tasks = self.tasks.write().await;
+            let stale: Vec<String> = tasks
+                .values()
+                .filter(|t| t.parent.as_deref() == Some(id.as_str()))
+                .map(|t| t.id.clone())
+                .collect();
+            for cid in stale {
+                tasks.remove(&cid);
+            }
+        }
+
         let (tx, mut rx) = tokio::sync::mpsc::channel::<FolderFile>(512);
         // The sidecar remembers every file found so far *and* every listing that
         // already completed. Resuming therefore neither re-lists the whole tree
@@ -1778,6 +1793,10 @@ impl TransferManager {
         let mut front: std::collections::VecDeque<FolderFile> = std::collections::VecDeque::new();
         let mut held: std::collections::VecDeque<FolderFile> = std::collections::VecDeque::new();
         let mut live: Vec<(String, String)> = Vec::new();
+        // Children that failed and were *kept* rather than deleted: the expanded
+        // list shows their name and error, and "重试" resumes that same row. A
+        // retried one moves back into `live` and starts counting again.
+        let mut failed_children: Vec<(String, String)> = Vec::new();
         let mut walking = true;
         let mut made_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         let mut bytes_total = 0u64;
@@ -1928,12 +1947,68 @@ impl TransferManager {
                             if let Some(err) = error.filter(|e| !e.is_empty()) {
                                 first_error.get_or_insert(err);
                             }
+                            // Keep the row: the user needs to see which file it
+                            // was and why, and retry that one file.
+                            failed_children.push((cid.clone(), key.clone()));
+                            live.retain(|(x, _)| x != &cid);
+                            continue;
                         }
+                        // A skipped file is gone on purpose.
                     }
                     _ => continue,
                 }
                 self.tasks.write().await.remove(&cid);
                 live.retain(|(x, _)| x != &cid);
+            }
+
+            // A failed file the user retried comes back to life on the same row:
+            // pick it up, drop it from the failure count and let `live` reap it.
+            if !failed_children.is_empty() {
+                let snapshot = {
+                    let tasks = self.tasks.read().await;
+                    failed_children
+                        .iter()
+                        .map(|(cid, key)| {
+                            tasks.get(cid).map(|t| {
+                                (
+                                    cid.clone(),
+                                    key.clone(),
+                                    t.status.clone(),
+                                    t.transferred,
+                                    t.size,
+                                )
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let mut still: Vec<(String, String)> = Vec::new();
+                let mut finished: Vec<String> = Vec::new();
+                for row in snapshot {
+                    let Some((cid, key, status, transferred, size)) = row else {
+                        // Removed by the user: forget it.
+                        continue;
+                    };
+                    match status.as_str() {
+                        "queued" | "running" | "hashing" => {
+                            failed_files.remove(&key);
+                            live.push((cid, key));
+                        }
+                        "done" => {
+                            failed_files.remove(&key);
+                            stored.insert(key.clone(), size.max(transferred));
+                            done_files.insert(key);
+                            finished.push(cid);
+                        }
+                        _ => still.push((cid, key)),
+                    }
+                }
+                failed_children = still;
+                if !finished.is_empty() {
+                    let mut tasks = self.tasks.write().await;
+                    for cid in finished {
+                        tasks.remove(&cid);
+                    }
+                }
             }
 
             // Announce the folder's own numbers, not its children's. A child

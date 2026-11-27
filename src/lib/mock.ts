@@ -188,6 +188,9 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 // ------------------------------------------------------------------ transfers
 let transfers: TransferTask[] = [];
+
+/** What the mock does with a folder's children when they are skipped/retried. */
+const kidActions = new Map<string, "canceled" | "running">();
 const transferListeners = new Set<(t: TransferTask) => void>();
 // Batch listeners live in their own set: mixing them into `transferListeners`
 // fed a single task to a callback that expected an array, which threw inside
@@ -889,7 +892,13 @@ export const mockApi = {
 
   transfersList: async () => transfers,
 
-  transferCancel: async (id: string) => patchTask(id, { status: "canceled", speed: 0 }),
+  transferCancel: async (id: string) => {
+    if (id.includes("-kid-")) {
+      kidActions.set(id, "canceled");
+      return;
+    }
+    return patchTask(id, { status: "canceled", speed: 0 });
+  },
 
   transferPause: async (id: string) => patchTask(id, { status: "paused", speed: 0 }),
 
@@ -901,6 +910,13 @@ export const mockApi = {
       { name: "开场动画.mov", size: 820_000_000, transferred: 640_000_000, status: "running" as const },
       { name: "logo 导出/logo@2x.png", size: 12_400_000, transferred: 12_400_000, status: "done" as const },
       { name: "分镜稿/第 03 版.psd", size: 410_000_000, transferred: 96_000_000, status: "running" as const },
+      {
+        name: "素材/2024 年终盘点·超长名字的录屏文件.mp4",
+        size: 610_000_000,
+        transferred: 12_000_000,
+        status: "failed" as const,
+        error: "下载失败（HTTP 503）",
+      },
     ].map((row, index) => ({
       id: `${id}-kid-${index}`,
       kind: "download" as const,
@@ -912,7 +928,7 @@ export const mockApi = {
       transferred: row.transferred,
       speed: row.status === "running" ? 4_800_000 : 0,
       status: row.status,
-      error: null,
+      error: ("error" in row ? (row.error as string) : null),
       createdAt: base,
       updatedAt: base,
       rapid: false,
@@ -926,7 +942,14 @@ export const mockApi = {
       cross: null,
       parent: id,
       hidden: true,
-    }));
+    })).map((kid) => {
+      // Mock children are synthesised on every poll, so a skip or a retry has
+      // to be remembered here or the row would spring back.
+      const forced = kidActions.get(kid.id);
+      if (!forced) return kid;
+      if (forced === "canceled") return { ...kid, status: "canceled" as const, speed: 0 };
+      return { ...kid, status: "running" as const, error: null, speed: 4_800_000 };
+    });
   },
 
   transferRemove: async (id: string, _purgeLocal = false) => {
@@ -935,6 +958,10 @@ export const mockApi = {
   },
 
   transferRetry: async (id: string) => {
+    if (id.includes("-kid-")) {
+      kidActions.set(id, "running");
+      return { id, kind: "download", name: "重试中的文件", status: "running" } as TransferTask;
+    }
     const task = transfers.find((t) => t.id === id);
     if (!task) throw new Error("任务不存在");
     return patchTask(id, {
