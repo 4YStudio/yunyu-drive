@@ -975,18 +975,20 @@ onActivated(() => {
                   class="kid-act"
                   type="button"
                   title="跳过这个文件，不再下载它"
+                  aria-label="跳过这个文件"
                   @click.stop="skipKid(kid)"
                 >
-                  跳过
+                  <Icon name="x" :size="12" />
                 </button>
                 <button
                   v-else
                   class="kid-act kid-act--retry"
                   type="button"
                   title="重新下载这个文件"
+                  aria-label="重新下载这个文件"
                   @click.stop="retryKid(kid)"
                 >
-                  重试
+                  <Icon name="refresh" :size="12" />
                 </button>
               </div>
               <div v-if="kid.status !== 'failed' && kid.status !== 'canceled'" class="kid-bar">
@@ -1548,7 +1550,7 @@ onActivated(() => {
 }
 .kid-head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
 }
@@ -1583,13 +1585,15 @@ onActivated(() => {
 }
 .kid-act {
   flex: none;
-  padding: 1px 7px;
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
   border: 1px solid var(--line);
   border-radius: 999px;
   background: transparent;
   color: var(--text-2);
-  font-size: 11px;
-  line-height: 1.5;
   cursor: pointer;
   transition: color 0.16s ease, border-color 0.16s ease;
 }
