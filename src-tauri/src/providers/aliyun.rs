@@ -141,7 +141,26 @@ pub struct AliyunProvider {
     /// The referer that satisfied the OSS signature, once one has. Cached so a
     /// download of a few hundred segments does not probe both on every range.
     referer: std::sync::OnceLock<&'static str>,
+    /// Signed byte urls of the files being downloaded right now, keyed by file
+    /// id. Minting one per range was the mistake that made 阿里云 answer 429
+    /// `TooManyRequests`: a 64-connection download of one file asked for a new
+    /// url per segment, i.e. thousands of calls in a couple of minutes. The url
+    /// lives four hours, so it is re-minted on a timer only to spread the load
+    /// over nodes, not because it expired.
+    urls: tokio::sync::Mutex<std::collections::HashMap<String, SignedUrl>>,
 }
+
+/// One minted url and when it was minted.
+struct SignedUrl {
+    url: String,
+    size: u64,
+    at: std::time::Instant,
+}
+
+/// How long a minted url is reused before a fresh one is asked for. Long enough
+/// that a segmented download makes at most one call per couple of minutes,
+/// short enough that segments still land on different CDN nodes over time.
+const URL_REUSE: std::time::Duration = std::time::Duration::from_secs(120);
 
 impl AliyunProvider {
     pub fn new(creds: AliyunCredentials, credential_path: String) -> Self {
@@ -151,6 +170,7 @@ impl AliyunProvider {
             drive_settled: std::sync::atomic::AtomicBool::new(false),
             client: std::sync::OnceLock::new(),
             referer: std::sync::OnceLock::new(),
+            urls: tokio::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -843,33 +863,86 @@ impl AliyunProvider {
             [CANARY_ANDROID, CANARY_WEB]
         };
         for tag in order {
-            let token = self.token().await?;
-            let (device, signature) = self.sign().await?;
-            let value = self
-                .raw_post_as(
-                    API,
-                    "/v2/file/get_download_url",
-                    &body,
-                    &token,
-                    Some((&device, &signature)),
-                    Some(tag),
-                    &[],
-                )
-                .await?;
-            let size = value.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-            let url = value
-                .get("url")
-                .or_else(|| value.get("cdn_url"))
-                .and_then(|v| v.as_str())
-                .filter(|u| !u.is_empty());
-            match url {
-                Some(url) => return Ok((url.to_string(), size)),
-                None => last = format!("size={size}"),
+            // 429 means the account asked for too many urls in a short window.
+            // The call itself is fine, so pause and try again instead of
+            // failing a segment (and drawing another 429 from its retry).
+            let mut delay = std::time::Duration::from_millis(800);
+            let mut attempt = 0;
+            loop {
+                let token = self.token().await?;
+                let (device, signature) = self.sign().await?;
+                let call = self
+                    .raw_post_as(
+                        API,
+                        "/v2/file/get_download_url",
+                        &body,
+                        &token,
+                        Some((&device, &signature)),
+                        Some(tag),
+                        &[],
+                    )
+                    .await;
+                match call {
+                    Ok(value) => {
+                        let size = value.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let url = value
+                            .get("url")
+                            .or_else(|| value.get("cdn_url"))
+                            .and_then(|v| v.as_str())
+                            .filter(|u| !u.is_empty());
+                        match url {
+                            Some(url) => return Ok((url.to_string(), size)),
+                            None => {
+                                last = format!("size={size}");
+                                break;
+                            }
+                        }
+                    }
+                    Err(err) if attempt < 2 && throttled(&err.0) => {
+                        attempt += 1;
+                        crate::ylog!("aliyun: get_download_url throttled, retrying in {delay:?}");
+                        tokio::time::sleep(delay).await;
+                        delay *= 3;
+                    }
+                    Err(err) => return Err(err),
+                }
             }
         }
         Err(AppError::new(format!(
             "阿里云盘没有返回下载地址（{last}）"
         )))
+    }
+
+    /// The url of a file, minted at most once per [`URL_REUSE`].
+    ///
+    /// The lock is held across the mint on purpose: a segmented download starts
+    /// dozens of range requests at the same instant, and letting them all mint
+    /// is exactly what caused the 429 storm.
+    async fn cached_url(&self, fid: &str) -> AppResult<(String, u64)> {
+        let mut urls = self.urls.lock().await;
+        if let Some(entry) = urls.get(fid) {
+            if entry.at.elapsed() < URL_REUSE {
+                return Ok((entry.url.clone(), entry.size));
+            }
+        }
+        let (url, size) = self.download_url(fid).await?;
+        if urls.len() > 64 {
+            urls.clear();
+        }
+        urls.insert(
+            fid.to_string(),
+            SignedUrl {
+                url: url.clone(),
+                size,
+                at: std::time::Instant::now(),
+            },
+        );
+        Ok((url, size))
+    }
+
+    /// Drops a url that the CDN rejected, so the next range mints a fresh one.
+    async fn forget_url(&self, fid: &str) {
+        self.urls.lock().await.remove(fid);
     }
 
     fn entry(&self, item: &Value, parent: &str) -> EntryDto {
@@ -1478,18 +1551,42 @@ impl DriveProvider for AliyunProvider {
     }
 
     async fn open_download(&self, fid: &str, start: u64) -> AppResult<DownloadHandle> {
-        let (url, size) = self.download_url(fid).await?;
+        let (url, size) = self.cached_url(fid).await?;
 
         let range = if start > 0 {
             Some(format!("bytes={start}-"))
         } else {
             None
         };
-        let res = self.download_get(&url, range).await?;
+        let res = self.download_get(&url, range.clone()).await?;
         if !res.status().is_success() && res.status() != reqwest::StatusCode::PARTIAL_CONTENT {
             let status = res.status().as_u16();
             let body = res.text().await.unwrap_or_default();
             crate::ylog!("aliyun: download HTTP {status} body={}", &body[..body.len().min(300)]);
+            // A node that is briefly down answers 5xx; the next mint usually
+            // lands elsewhere, so try that once before giving up.
+            if transient_status(status) {
+                self.forget_url(fid).await;
+                let (url, size) = self.cached_url(fid).await?;
+                let res = self.download_get(&url, range).await?;
+                if !res.status().is_success()
+                    && res.status() != reqwest::StatusCode::PARTIAL_CONTENT
+                {
+                    let code = res.status().as_u16();
+                    let body = res.text().await.unwrap_or_default();
+                    return Err(AppError::new(format!("下载失败（HTTP {code}）：{body}")));
+                }
+                let stream = {
+                    use futures_util::StreamExt;
+                    res.bytes_stream()
+                        .map(|chunk| chunk.map_err(|e| AppError::new(format!("读取失败：{e}"))))
+                };
+                return Ok(DownloadHandle {
+                    size,
+                    md5: None,
+                    stream: Box::new(stream),
+                });
+            }
             return Err(AppError::new(format!("下载失败（HTTP {status}）：{body}")));
         }
         // A CDN that ignores `Range` answers 200 with the whole body. Appending
@@ -1515,10 +1612,11 @@ impl DriveProvider for AliyunProvider {
     }
 
     async fn open_download_range(&self, fid: &str, start: u64, end: Option<u64>) -> RangeResult {
-        // A fresh url per range on purpose: the CDN load-balances by url, so
-        // re-minting is what spreads the segments over different nodes instead
-        // of queueing hundreds of requests behind one.
-        let (url, size) = match self.download_url(fid).await {
+        // One url per file per couple of minutes: minting per range looked like
+        // a good way to spread segments over CDN nodes, but it also asked the
+        // API for thousands of urls and got 429 `TooManyRequests` back (see
+        // `cached_url`).
+        let (url, size) = match self.cached_url(fid).await {
             Ok(pair) => pair,
             Err(err) => return RangeResult::from_error(err),
         };
@@ -1540,6 +1638,7 @@ impl DriveProvider for AliyunProvider {
             // 401/403/410/412 on a signed url mean the signature is gone, which
             // a fresh url fixes; 404 means the file itself is gone.
             if matches!(code, 401 | 403 | 410 | 412) {
+                self.forget_url(fid).await;
                 return RangeResult::Expired;
             }
             let body = res.text().await.unwrap_or_default();
@@ -1547,6 +1646,13 @@ impl DriveProvider for AliyunProvider {
                 "aliyun: range HTTP {code} body={}",
                 &body[..body.len().min(300)]
             );
+            // 5xx is one CDN node having a bad minute (the 503 nginx page seen
+            // in the logs). Dropping the url makes the next round land on
+            // another node instead of failing the whole download.
+            if transient_status(code) {
+                self.forget_url(fid).await;
+                return RangeResult::Expired;
+            }
             return RangeResult::Failed(AppError::new(format!("下载失败（HTTP {code}）：{body}")));
         }
         // A CDN that ignores `Range` answers 200 with the whole body; writing
@@ -3010,5 +3116,146 @@ mod live_tests {
         drive.delete(&[native]).await.expect("delete");
         let _ = std::fs::remove_file(&local);
         println!("deleted {renamed}");
+    }
+}
+
+/// 5xx from a CDN node: worth another mint, another node.
+fn transient_status(code: u16) -> bool {
+    matches!(code, 500 | 502 | 503 | 504)
+}
+
+/// True when an error text is the server asking us to slow down.
+fn throttled(text: &str) -> bool {
+    let low = text.to_lowercase();
+    low.contains("429")
+        || low.contains("too many requests")
+        || low.contains("toomanyrequests")
+        || low.contains("blockexception")
+        || low.contains("rate limit")
+}
+
+#[cfg(test)]
+mod url_cache_tests {
+    use super::throttled;
+
+    #[test]
+    fn recognises_every_throttle_shape() {
+        assert!(throttled("阿里云盘：Too many requests（TooManyRequests）"));
+        assert!(throttled("HTTP 429 Too Many Requests"));
+        assert!(throttled("rule:TooManyRequests（BlockException）"));
+        assert!(!throttled("HTTP 503 Service Temporarily Unavailable"));
+        assert!(!throttled("文件不存在"));
+    }
+}
+
+/// Live check for the 429 storm: one segmented download of a real file must
+/// mint a handful of urls, not one per range.
+///
+/// `cargo test --lib aliyun_live_url_budget -- --ignored --nocapture`
+#[cfg(test)]
+mod live_url_budget {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "hits the real 阿里云盘 account"]
+    async fn aliyun_live_url_budget() {
+        let Some(provider) = crate::share_live::drive(ProviderId::Aliyun) else {
+            panic!("aliyun not logged in");
+        };
+        // The folder is taken from `YY_PROBE_DIR` (a real one from a previous
+        // failed download), otherwise the first two levels of the root are
+        // searched for any file big enough to be split.
+        let seed = std::env::var("YY_PROBE_DIR")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_default();
+        let mut level: Vec<String> = vec![seed];
+        let mut picked: Option<(String, String, u64)> = None;
+        for _depth in 0..2 {
+            let mut next = Vec::new();
+            for dir in level {
+                let Ok(listing) = provider.list(&dir).await else {
+                    continue;
+                };
+                for entry in &listing.entries {
+                    if entry.is_dir {
+                        next.push(native_of(&entry.fid).to_string());
+                    } else if entry.size > 20 * 1024 * 1024 {
+                        let better = match &picked {
+                            Some((_, _, size)) => entry.size < *size,
+                            None => true,
+                        };
+                        if better {
+                            picked = Some((native_of(&entry.fid).to_string(), entry.name.clone(), entry.size));
+                        }
+                    }
+                }
+            }
+            level = next;
+        }
+        let (fid, name, size) = match picked {
+            Some(v) => v,
+            None => {
+                println!("[probe] no file to probe, skipping");
+                return;
+            }
+        };
+        println!("[probe] {name} {size} bytes");
+
+        crate::net::clear();
+        let part = std::env::temp_dir().join(format!("yunyu-urlprobe-{}.part", std::process::id()));
+        let source = crate::engine::source::provider_source(
+            Arc::clone(&provider),
+            fid.clone(),
+            part.display().to_string(),
+        );
+        let token = CancellationToken::new();
+        let done = Arc::new(AtomicU64::new(0));
+        let outcome = crate::engine::download_with_stats(
+            Arc::clone(&provider),
+            source,
+            "aliyun",
+            &part,
+            size,
+            done,
+            0,
+            token,
+            None,
+            None,
+        )
+        .await
+        .expect("download");
+        let written = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        let _ = std::fs::remove_file(&part);
+        println!("[probe] segmented={outcome} written={written}");
+
+        let records = crate::net::tail(0, 400, false);
+        let mints: Vec<_> = records
+            .iter()
+            .filter(|r| r.url.contains("get_download_url"))
+            .collect();
+        let throttled: Vec<_> = mints
+            .iter()
+            .filter(|r| r.status == Some(429) || r.resp_body.contains("TooManyRequests"))
+            .collect();
+        let ranges = records
+            .iter()
+            .filter(|r| r.method == "GET" && r.status == Some(206))
+            .count();
+        println!(
+            "[probe] mints={} throttled={} range206={}",
+            mints.len(),
+            throttled.len(),
+            ranges
+        );
+        assert!(outcome, "engine did not take the segmented path");
+        assert_eq!(written, size, "downloaded size mismatch");
+        assert!(throttled.is_empty(), "still throttled: {}", throttled.len());
+        assert!(
+            mints.len() <= 3,
+            "minted {} urls for one file, expected the cache to hold",
+            mints.len()
+        );
     }
 }
