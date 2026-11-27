@@ -1032,6 +1032,7 @@ export const mockEvents = {
     };
   },
   onInAppNotify: async (_cb: (evt: { title: string; body: string }) => void) => () => {},
+  onAuthExpired: async (_cb: (evt: { provider: string; name: string }) => void) => () => {},
   onDeeplink: async (_cb: (link: string) => void) => () => {},
   onNavigate: async (_cb: (view: string) => void) => () => {},
 };

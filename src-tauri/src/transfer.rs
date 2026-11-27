@@ -3361,6 +3361,11 @@ impl UploadSink for OffsetSink {
 /// bodies, DNS hiccups. A server verdict (bad cookie, missing file, hash
 /// mismatch) is never retried — it would fail identically every time.
 fn is_retryable(err: &AppError) -> bool {
+    // An expired login cannot be fixed by trying again: retrying it was why a
+    // dead session showed up as a progress bar that never moved.
+    if crate::error::is_auth_error(&err.0) {
+        return false;
+    }
     let text = err.0.to_lowercase();
     // A verdict that will not change on a second attempt. These are checked
     // first: a message can mention a connection ("连接已关闭，写入磁盘失败")
@@ -3438,6 +3443,9 @@ async fn finish_failed(
 ) {
     let now = now_millis();
     let mut retried = 0u32;
+    // The drive's name and whether this failure was a dead session: both are
+    // only known inside the patch closure, and the alert has to fire after.
+    let mut expired: Option<(String, String)> = None;
     manager
         .patch(id, app, |t| {
             t.speed = 0.0;
@@ -3460,10 +3468,89 @@ async fn finish_failed(
                 t.status = "failed".into();
                 t.error = Some(message.clone());
             }
+            if !canceled && crate::error::is_auth_error(&message) {
+                let name = crate::providers::ProviderId::parse(&t.provider)
+                    .map(|id| id.display_name().to_string())
+                    .unwrap_or_else(|| t.provider.clone());
+                t.status = "failed".into();
+                t.retry_at = None;
+                t.error = Some(format!(
+                    "{name}的登录状态已过期，请到「设置 → 网盘」重新登录后再点继续。（{message}）"
+                ));
+                expired = Some((t.provider.clone(), name));
+            }
         })
         .await;
+    if let Some((provider, name)) = expired {
+        crate::ylog!("{provider}: 传输因登录失效中止，已提示用户重新登录");
+        let _ = app.emit(
+            "auth://expired",
+            serde_json::json!({ "provider": provider, "name": name }),
+        );
+        if announce_auth_alert(&provider) {
+            crate::tray::notify(
+                app,
+                "登录已过期",
+                &format!("{name} 的登录状态失效了，传输已暂停。请到「设置 → 网盘」重新登录。"),
+            );
+        }
+    }
     if retried > 0 {
         crate::ylog!("{} 失败，第 {retried} 次自动重试：{message}", id);
+    }
+}
+
+/// One alert per drive per run: three files of the same folder failing on a
+/// dead session is one problem, not three notifications.
+fn announce_auth_alert(provider: &str) -> bool {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let seen = SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    match seen.lock() {
+        Ok(mut seen) => seen.insert(provider.to_string()),
+        Err(_) => true,
+    }
+}
+
+/// Keeps the speed readout from blinking.
+///
+/// A segmented download stalls for a few hundred milliseconds all the time —
+/// between segment hand-offs, while a fresh url is minted, on the first slow
+/// bytes of a range. The smoothed rate then dips under 1 B/s, the UI has
+/// nothing to show and prints a dash, and the next tick puts a number back:
+/// that is the flicker. Holding the last real rate for a short grace period
+/// removes it, while a task that really stopped still falls to zero.
+struct SpeedHold {
+    value: f64,
+    at: Instant,
+}
+
+impl SpeedHold {
+    fn new() -> Self {
+        Self {
+            value: 0.0,
+            at: Instant::now(),
+        }
+    }
+
+    /// Drops the remembered rate — a retry or a new baseline means the old
+    /// number described different bytes.
+    fn reset(&mut self) {
+        self.value = 0.0;
+        self.at = Instant::now();
+    }
+
+    fn apply(&mut self, instant: f64, now: Instant, grace: Duration) -> f64 {
+        if instant >= 1.0 {
+            self.value = instant;
+            self.at = now;
+            return instant;
+        }
+        if self.value > 0.0 && now.duration_since(self.at) < grace {
+            return self.value;
+        }
+        self.value = 0.0;
+        0.0
     }
 }
 
@@ -3484,10 +3571,18 @@ fn spawn_ticker(
         // the UI renders as "—" and made speed/ETA flicker every other frame).
         const TICK_MS: u64 = 400;
         const WINDOW: u64 = 3;
+        /// Long enough to cover a url refresh or a slow first range, short
+        /// enough that a real stop shows up as a dash quickly.
+        const SPEED_HOLD: Duration = Duration::from_millis(2500);
+        /// No byte moved for this long while the task claims to be running.
+        const STALL_LIMIT: Duration = Duration::from_secs(120);
         let mut samples: std::collections::VecDeque<u64> = std::collections::VecDeque::new();
         let mut last_at = Instant::now();
         let mut last = done.load(Ordering::Relaxed);
         let mut smoothed = 0.0f64;
+        let mut hold = SpeedHold::new();
+        let mut moved_at = Instant::now();
+        let mut stalled = false;
         let mut interval = tokio::time::interval(Duration::from_millis(TICK_MS));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut seen_epoch = epoch.load(Ordering::Relaxed);
@@ -3499,12 +3594,22 @@ fn spawn_ticker(
             // that as a new baseline instead of reporting those bytes as fresh
             // throughput (which showed up as a multi-MB/s spike).
             let current_epoch = epoch.load(Ordering::Relaxed);
+            if current != last {
+                moved_at = now;
+            }
+            // A dead session used to leave a bar sitting still forever, with no
+            // error to explain it. Two minutes of a *running* task moving zero
+            // bytes is not slow, it is stuck: say so and stop.
+            if now.duration_since(moved_at) > STALL_LIMIT && current == last {
+                stalled = true;
+            }
             if current_epoch != seen_epoch || current < last {
                 seen_epoch = current_epoch;
                 samples.clear();
                 last = current;
                 last_at = now;
                 smoothed = 0.0;
+                hold.reset();
                 continue;
             }
             let elapsed = now.duration_since(last_at).as_secs_f64();
@@ -3529,9 +3634,9 @@ fn spawn_ticker(
             } else {
                 smoothed + (instant - smoothed) * 0.25
             };
-            if smoothed < 1.0 {
-                smoothed = 0.0;
-            }
+            // Below 1 B/s is a stall, not a speed: keep the last real rate for
+            // a moment so the row does not blink between a number and a dash.
+            smoothed = hold.apply(smoothed, now, SPEED_HOLD);
             // A paused row must not keep showing throughput: the worker is gone
             // but this ticker still runs until the cancel unwinds, and its next
             // sample used to write a stale speed back onto the paused task.
@@ -3559,6 +3664,25 @@ fn spawn_ticker(
                 })
                 .await;
             if !still_active {
+                return;
+            }
+            if stalled {
+                crate::ylog!("{id} 连续 120 秒没有数据进出，判定为卡住");
+                manager.patch(&id, &app, |t| {
+                    t.status = "failed".to_string();
+                    t.speed = 0.0;
+                    t.retry_at = None;
+                    t.error = Some(
+                        "任务卡住了：两分钟没有任何数据进出，可能是登录失效、网络中断或网盘限流，请检查后点继续。"
+                            .to_string(),
+                    );
+                })
+                .await;
+                crate::tray::notify(
+                    &app,
+                    "传输卡住了",
+                    "两分钟没有任何数据进出，任务已停止，检查后可以点继续。",
+                );
                 return;
             }
         }
@@ -4524,6 +4648,13 @@ mod retry_tests {
             "写入磁盘失败：磁盘空间不足",
             "没有权限访问目标目录",
             "服务器不支持分段下载",
+            // A dead session: retrying it is what turned an expired login into
+            // a progress bar that never moved.
+            "天翼云盘：登录超时，请重新登录。（990001）",
+            "115 网盘：登录超时，请重新登录。",
+            "139 登录已过期，请重新登录",
+            "阿里云盘：登录状态已失效，请重新设置 Cookie",
+            "123 网盘：cookie token is empty",
         ] {
             assert!(!is_retryable(&AppError::new(msg)), "must not retry: {msg}");
         }
@@ -6219,5 +6350,45 @@ mod probe_cleanup {
             .collect();
         println!("[sweep] removed={removed} remaining={others:?}");
         assert!(others.is_empty(), "leftovers: {others:?}");
+    }
+}
+
+#[cfg(test)]
+mod speed_hold_tests {
+    use super::*;
+
+    /// The readout must survive the stalls a segmented download always has,
+    /// and still fall to "no speed" once the task really stopped.
+    #[test]
+    fn a_brief_stall_keeps_the_rate_and_a_long_one_drops_it() {
+        let grace = Duration::from_millis(2500);
+        let mut hold = SpeedHold::new();
+        let start = Instant::now();
+        let rate = 5.0 * 1024.0 * 1024.0;
+        assert_eq!(hold.apply(rate, start, grace), rate);
+        // One tick with no bytes: the row keeps showing 5 MB/s.
+        assert_eq!(
+            hold.apply(0.0, start + Duration::from_millis(400), grace),
+            rate
+        );
+        assert_eq!(
+            hold.apply(0.0, start + Duration::from_secs(2), grace),
+            rate
+        );
+        // Past the grace window nothing is moving, so the dash is honest.
+        assert_eq!(hold.apply(0.0, start + Duration::from_secs(3), grace), 0.0);
+    }
+
+    #[test]
+    fn a_retry_forgets_the_old_rate() {
+        let grace = Duration::from_millis(2500);
+        let mut hold = SpeedHold::new();
+        let start = Instant::now();
+        let _ = hold.apply(3.0 * 1024.0 * 1024.0, start, grace);
+        hold.reset();
+        assert_eq!(
+            hold.apply(0.0, start + Duration::from_millis(100), grace),
+            0.0
+        );
     }
 }

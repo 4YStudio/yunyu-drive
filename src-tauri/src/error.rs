@@ -59,6 +59,39 @@ pub fn io_message(err: &std::io::Error, path: Option<&std::path::Path>) -> Strin
     }
 }
 
+/// True when the drive is telling us the session is gone.
+///
+/// These used to be retried like any other failure, which is why an expired
+/// login looked like a download that simply stopped moving: the queue kept
+/// re-dialling with credentials the server had already rejected.
+pub fn is_auth_error(text: &str) -> bool {
+    let text = text.to_lowercase();
+    const NEEDLES: [&str; 14] = [
+        "登录超时",
+        "登录已过期",
+        "登录过期",
+        "登录状态",
+        "登录已失效",
+        "未登录",
+        "重新登录",
+        "重新设置 cookie",
+        "unauthorized",
+        "invalid sessionkey",
+        "sessionkey",
+        "access token",
+        "鉴权失败",
+        "invalid access",
+    ];
+    if NEEDLES.iter().any(|needle| text.contains(needle)) {
+        return true;
+    }
+    // `cookie` alone shows up in harmless messages; these are the failures.
+    text.contains("cookie")
+        && ["失效", "过期", "无效", "empty", "已断开"]
+            .iter()
+            .any(|word| text.contains(word))
+}
+
 /// True when an error text came from reading a local file (as opposed to the
 /// drive): used to add the path where the first message had none.
 pub fn is_local_file_error(text: &str) -> bool {
@@ -165,6 +198,28 @@ mod io_message_tests {
         let path = std::path::Path::new("/home/me/桌面/报表.xlsx");
         let text = io_message(&raw(5), Some(path));
         assert!(text.contains("/home/me/桌面/报表.xlsx"), "{text}");
+    }
+
+    #[test]
+    fn a_dead_session_is_recognised_and_a_normal_failure_is_not() {
+        for text in [
+            "天翼云盘：登录超时，请重新登录。（990001）",
+            "115 网盘：登录超时，请重新登录。",
+            "139 登录已过期，请重新登录",
+            "阿里云盘：登录状态已失效，请重新设置 Cookie",
+            "123 网盘：cookie token is empty",
+            "cloud189: InvalidSessionKey",
+        ] {
+            assert!(is_auth_error(text), "should look like a dead session: {text}");
+        }
+        for text in [
+            "阿里云盘：请求失败（HTTP 503）",
+            "网盘限流了（请求过多），等几分钟再点继续即可",
+            "磁盘空间不足",
+            "文件名包含非法字符",
+        ] {
+            assert!(!is_auth_error(text), "should not look like a dead session: {text}");
+        }
     }
 
     #[test]

@@ -309,6 +309,9 @@ export const events = {
   onInAppNotify: (cb: (evt: { title: string; body: string }) => void): Promise<UnlistenFn> =>
     listen<{ title: string; body: string }>("notify://inapp", (e) => cb(e.payload)),
   /** How many files a folder walk has found so far, before any task exists. */
+  /** A drive rejected the session during a transfer (`auth://expired`). */
+  onAuthExpired: (cb: (evt: { provider: string; name: string }) => void): Promise<UnlistenFn> =>
+    listen<{ provider: string; name: string }>("auth://expired", (e) => cb(e.payload)),
   onWebLogin: (cb: (evt: WebLoginEvent) => void): Promise<UnlistenFn> =>
     listen<WebLoginEvent>("auth://web-login", (e) => cb(e.payload)),
   onWebLogin139: (cb: (evt: WebLoginEvent) => void): Promise<UnlistenFn> =>

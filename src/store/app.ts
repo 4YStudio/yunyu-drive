@@ -553,6 +553,15 @@ export async function bootstrap() {
   });
   await events.onTransfersBatch(applyTransfers);
   await events.onInAppNotify((evt) => toast(evt.body ? `${evt.title} · ${evt.body}` : evt.title, "success"));
+  // A transfer stopped because the drive forgot us: say so once, and refresh the
+  // per-drive login state so the sidebar and settings stop claiming otherwise.
+  let expiredNotified = "";
+  await events.onAuthExpired((evt) => {
+    if (expiredNotified === evt.provider) return;
+    expiredNotified = evt.provider;
+    toast(`${evt.name} 的登录状态已过期，请到「设置 → 网盘」重新登录`, "error");
+    void loadProviderStates();
+  });
   await events.onTransfersRemovedMany(forgetTransfers);
   await events.onDeeplink((link) => openShareLink(link));
   // The tray's "传输列表" item switches screens from outside the UI.
