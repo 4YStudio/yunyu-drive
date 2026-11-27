@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -329,6 +329,26 @@ pub struct TransferManager {
 /// Upper bound on tasks written to `transfers.json`. Bounds the file at a few
 /// hundred KiB while still keeping a whole large queue alive across restarts.
 const PERSIST_LIMIT: usize = 4000;
+
+/// How often a running queue is written to disk.
+///
+/// Only terminal states used to be persisted, so a running download could be
+/// missing from `transfers.json` entirely when the app was killed — on restart
+/// there was nothing to resume and the file was fetched again from zero. A few
+/// seconds of loss is fine; losing the whole task is not.
+const PERSIST_INTERVAL_MS: i64 = 3000;
+
+/// Throttle for the write above: true when it is time to persist again.
+fn persist_due() -> bool {
+    static LAST: AtomicI64 = AtomicI64::new(0);
+    let now = now_millis();
+    let last = LAST.load(Ordering::Relaxed);
+    if now - last < PERSIST_INTERVAL_MS {
+        return false;
+    }
+    LAST.store(now, Ordering::Relaxed);
+    true
+}
 
 /// Process-wide download cap in bytes per second (0 = unlimited).
 ///
@@ -793,6 +813,12 @@ impl TransferManager {
             .write()
             .await
             .insert(task.id.clone(), task.clone());
+        // A task that only exists in memory does not survive a crash: write the
+        // queue out as soon as one appears (throttled, so a folder's children
+        // do not each cost a disk write).
+        if persist_due() {
+            self.persist().await;
+        }
         task
     }
 
@@ -817,7 +843,7 @@ impl TransferManager {
                 "done" | "failed" | "canceled" | "paused"
             );
             task.emit(app);
-            if terminal {
+            if terminal || persist_due() {
                 self.persist().await;
             }
         }
@@ -1055,17 +1081,28 @@ impl TransferManager {
         // A leftover `.part` from an earlier attempt (same directory, same
         // name) means the file is half fetched: keep that name so the Range
         // resume lines up instead of writing a second copy next to it.
-        let mut final_path = unique_path(&target_dir.join(&job.name));
+        let natural = target_dir.join(&job.name);
+        let mut final_path = unique_path(&natural);
         let mut part_path = with_suffix(&final_path, ".part");
-        let resume_path = with_suffix(&target_dir.join(&job.name), ".part");
+        let resume_path = with_suffix(&natural, ".part");
         // A `.part` on disk *is* the file we were downloading, so it wins even
         // when a finished file of the same name exists (a retry that clashed
         // with an older copy). Starting a fresh `"name (2).part"` next to it
         // threw away every byte the previous attempt had, which looked exactly
         // like "it is not resuming, it is downloading again".
+        //
+        // It also names the finished file: keeping the partial's own name is
+        // what stops a resumed download from landing next to the copy it just
+        // produced as "name (2)".
+        let mut already_there = false;
         if resume_path.exists() {
-            final_path = unique_path(&target_dir.join(&job.name));
             part_path = resume_path;
+            final_path = natural.clone();
+            // A partial next to a file of exactly the expected size means the
+            // download finished and only the cleanup was lost (the app was
+            // killed between the rename and the bookkeeping). Fetching it again
+            // would write a second copy of the same file.
+            already_there = job.size > 0 && file_complete(&natural, job.size).await;
         }
         // Bytes already on disk count immediately, otherwise the progress bar
         // jumps from 0 to a large number on the first tick. The part file is
@@ -1117,6 +1154,21 @@ impl TransferManager {
         let task = self.insert(task).await;
         if announce {
             task.emit(&app);
+        }
+
+        if already_there {
+            // Nothing left to fetch: drop the leftover partial and its plan and
+            // report the task as finished.
+            let _ = tokio::fs::remove_file(&part_path).await;
+            crate::engine::discard_progress(&part_path);
+            self.patch(&task.id, &app, |t| {
+                t.status = "done".to_string();
+                t.transferred = job.size;
+                t.speed = 0.0;
+                t.part_path = None;
+            })
+            .await;
+            return Ok(self.snapshot(&task.id).await.unwrap_or(task));
         }
 
         self.spawn_download(

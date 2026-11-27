@@ -1058,7 +1058,11 @@ onActivated(() => {
       </Modal>
     </div>
 
-    <!-- right-click menu: actions that belong to one row -->
+    <!-- right-click menu: actions that belong to one row. Teleported to the
+         body because the row lives inside a transformed wrapper, which turns
+         `position: fixed` into "fixed inside that element" — that is what put
+         the menu away from the pointer. -->
+    <Teleport to="body">
     <div v-if="menu" class="menu-scrim" @click="closeMenu" @contextmenu.prevent="closeMenu">
       <div class="menu" :style="{ left: `${menu.x}px`, top: `${menu.y}px` }" @click.stop>
         <button class="menu-item" @click="togglePin(menu.task)">
@@ -1101,6 +1105,7 @@ onActivated(() => {
         </button>
       </div>
     </div>
+    </Teleport>
   </section>
 </template>
 

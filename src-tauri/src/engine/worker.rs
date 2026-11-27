@@ -520,6 +520,29 @@ pub async fn run_segment(
 
 /// Consumes a ranged body into the file, advancing `cursor` as it goes.
 #[allow(clippy::too_many_arguments)]
+/// True when the message says the connection broke mid-body rather than the
+/// drive refusing the request.
+///
+/// These are the strings `reqwest`/`hyper` produce for a connection that closed
+/// under a response body, plus the providers' own wrapper (「读取失败：…」).
+fn stream_dropped(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    [
+        "error decoding response body",
+        "error reading a body from connection",
+        "connection reset",
+        "connection closed",
+        "broken pipe",
+        "unexpected eof",
+        "incomplete message",
+        "body write aborted",
+        "stream error",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn drain(
     handle: crate::providers::DownloadHandle,
     segment: Segment,
@@ -613,7 +636,20 @@ async fn drain(
         };
 
         let Some(item) = item else { break };
-        let chunk = item.map_err(FetchError::Failed)?;
+        let chunk = match item {
+            Ok(chunk) => chunk,
+            Err(err) => {
+                // A body that stops mid-flight ("error decoding response body",
+                // "connection reset") is the CDN dropping us, not a refusal:
+                // treat it as an expired link so the round re-mints a fresh url
+                // from a different node instead of retrying the same one and
+                // charging the file an attempt for each drop.
+                if stream_dropped(&err.to_string()) {
+                    return Err(FetchError::Expired);
+                }
+                return Err(FetchError::Failed(err));
+            }
+        };
         if chunk.is_empty() {
             continue;
         }

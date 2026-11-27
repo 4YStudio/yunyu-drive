@@ -759,9 +759,9 @@ onMounted(async () => {
 .panes {
   flex: 1;
   min-height: 0;
-  display: grid;
-  grid-template-columns: 168px minmax(0, 1fr);
-  gap: 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
   width: 100%;
   max-width: 980px;
   margin: 0 auto;
@@ -769,13 +769,17 @@ onMounted(async () => {
   box-sizing: border-box;
 }
 .nav {
-  position: sticky;
-  top: 0;
-  align-self: start;
+  /* Sections sit above the content as tabs: a left rail pushed the form
+     sideways and made the page feel like a second-level menu. */
   display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding-top: 2px;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--bg-2);
 }
 .nav-item {
   display: flex;
@@ -814,10 +818,7 @@ onMounted(async () => {
   color: var(--text-3);
 }
 .nav-foot {
-  margin: 14px 2px 0;
-  font-size: 10.8px;
-  line-height: 1.55;
-  color: var(--text-3);
+  display: none;
 }
 
 .pane {
@@ -1024,16 +1025,11 @@ onMounted(async () => {
 
 @media (max-width: 760px) {
   .panes {
-    grid-template-columns: minmax(0, 1fr);
     gap: 12px;
   }
   .nav {
-    position: static;
-    flex-direction: row;
-    flex-wrap: wrap;
-  }
-  .nav-foot {
-    display: none;
+    overflow-x: auto;
+    flex-wrap: nowrap;
   }
 }
 </style>
