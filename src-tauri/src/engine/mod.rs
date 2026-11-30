@@ -183,6 +183,38 @@ pub fn plan_bytes(part: &Path) -> u64 {
     meta::Progress::load(part).map(|plan| plan.bytes()).unwrap_or(0)
 }
 
+/// How many bytes of `part` are real, the same way a resume would count them.
+///
+/// With a sidecar the plan is the truth (the file is preallocated, so its
+/// length lies). Without one the file was written sequentially and its length
+/// *is* the truth — capping at `size` keeps a stale over-long partial from
+/// reporting more than the file should hold. Used to seed the task counter at
+/// startup, so a finished small-file partial does not flash 0 % before the
+/// supervisor renames it.
+pub fn partial_bytes(part: &Path, size: u64) -> u64 {
+    if has_sidecar(part) {
+        return plan_bytes(part).min(if size == 0 { u64::MAX } else { size });
+    }
+    let len = std::fs::metadata(part).map(|m| m.len()).unwrap_or(0);
+    if size == 0 {
+        len
+    } else {
+        len.min(size)
+    }
+}
+
+/// Whether a resume sidecar physically exists next to `part`.
+///
+/// `resume_state` collapses "no sidecar" and "a sidecar that does not belong"
+/// into the same `None`, but the two mean opposite things for a partial at
+/// full length: no sidecar means the file was written sequentially (small
+/// files, or a drive that cannot range) and is genuinely whole; a stale
+/// sidecar belonging to another file means the bytes underneath cannot be
+/// trusted and must be re-fetched.
+pub fn has_sidecar(part: &Path) -> bool {
+    meta::Progress::sidecar(part).exists()
+}
+
 pub fn resume_state(part: &Path, size: u64, source: &str) -> ResumeState {
     match meta::Progress::load(part).filter(|saved| saved.belongs_to(size, source)) {
         Some(saved) if saved.finished() => ResumeState::Finished,

@@ -696,12 +696,16 @@ impl TransferManager {
                 task.attempts = 0;
                 task.retry_at = None;
                 task.listing = false;
-                // Believe the partial file's plan rather than the saved
-                // counter — and not its length: the engine pre-allocates the
-                // file to its full size on the first write, so the length says
-                // nothing about how much is really there.
+                // Believe the partial's own accounting rather than the saved
+                // counter, and not blindly its length: a segmented download
+                // preallocates the file so the length lies, and the sidecar
+                // plan is the truth. A small-file partial has no sidecar and
+                // was written sequentially, so its length is the truth —
+                // `partial_bytes` picks the right one, which keeps a finished
+                // photo from flashing 0 % on startup before it is renamed.
                 if let Some(part) = task.part_path.as_deref() {
-                    task.transferred = crate::engine::plan_bytes(Path::new(part));
+                    let part = Path::new(part);
+                    task.transferred = crate::engine::partial_bytes(part, task.size);
                 }
             }
             restored.push(task);
@@ -1175,11 +1179,11 @@ impl TransferManager {
         }
         // Bytes already on disk count immediately, otherwise the progress bar
         // jumps from 0 to a large number on the first tick. The part file is
-        // pre-allocated, so its length is the *whole* file from the start; the
-        // plan is the only thing that knows how much of it is real. Seeding
-        // from the length made the bar show the full size and then drop back
-        // the moment the engine reported the truth.
-        let start = crate::engine::plan_bytes(&part_path);
+        // pre-allocated by the segmented engine, so its length is the *whole*
+        // file from the start; the sidecar plan is the only truth there. A
+        // small-file partial has no sidecar and was written sequentially, so
+        // its length is the truth — `partial_bytes` picks the right one.
+        let start = crate::engine::partial_bytes(&part_path, job.size);
         // Resume decisions are invisible from the outside: a task that starts
         // over looks exactly like one that continues until the byte counter
         // moves. One line here answers "did it find the partial" for a bug
@@ -2311,11 +2315,11 @@ impl TransferManager {
             .map(PathBuf::from)
             .unwrap_or_else(|| with_suffix(&final_path, ".part"));
         let part_for_patch = part_path.to_string_lossy().to_string();
-        // How much is really on disk. The `.part` file is pre-allocated to the
-        // whole size from the first byte, so `metadata().len()` would seed the
-        // task with the full file and the bar would jump to 100% the moment the
-        // user hits "resume".
-        let start = crate::engine::plan_bytes(&part_path);
+        // How much is really on disk. The `.part` file is pre-allocated by the
+        // segmented engine to the whole size from the first byte, so its length
+        // lies there — but a small-file partial has no sidecar and its length
+        // is the truth. `partial_bytes` picks whichever applies.
+        let start = crate::engine::partial_bytes(&part_path, task.size);
         let fid = task.fid.clone().unwrap_or_default();
         self.patch(id, &app, move |t| {
             t.status = "queued".to_string();
@@ -3444,7 +3448,25 @@ async fn append_dir_record(path: &Path, dir: &str, subs: &[SubDir]) {
     append_line(path, &line).await;
 }
 
+/// Creates the manifest's parent directory if it is missing.
+///
+/// The sidecar lives in `<store>/folders/`, which is not created anywhere at
+/// startup. Without this a fresh install wrote nothing: `OpenOptions::create`
+/// failed with ENOENT because the parent did not exist, and the error was
+/// swallowed — so the listing was never saved and a resume re-walked the whole
+/// tree. `create_dir_all` is a no-op once the directory exists, so calling it
+/// on every write costs one stat per file, which is negligible next to the
+/// network listing that produced the line.
+async fn ensure_manifest_dir(path: &Path) {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
+    }
+}
+
 async fn append_line(path: &Path, value: &serde_json::Value) {
+    ensure_manifest_dir(path).await;
     let Ok(mut line) = serde_json::to_vec(value) else {
         return;
     };
@@ -3461,6 +3483,7 @@ async fn append_line(path: &Path, value: &serde_json::Value) {
 
 /// Appends one file to a folder's sidecar listing.
 async fn append_manifest(path: &Path, file: &FolderFile) {
+    ensure_manifest_dir(path).await;
     let Ok(mut line) = serde_json::to_vec(file) else {
         return;
     };
@@ -3477,6 +3500,7 @@ async fn append_manifest(path: &Path, file: &FolderFile) {
 
 /// Marks a sidecar listing as complete, which is what makes it replayable.
 async fn append_manifest_end(path: &Path) {
+    ensure_manifest_dir(path).await;
     if let Ok(mut handle) = tokio::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -4026,11 +4050,25 @@ async fn run_provider_download(
             // Work remains. Hand the offset to the engine, which resumes from
             // its own plan; starting at `size` would read as "already done".
             crate::engine::ResumeState::Partial => start = 0,
-            // No plan, yet the file is at full length: the engine preallocates,
-            // so this is a file with holes in it, not a finished download.
-            // Trusting the length alone made a paused download report "done"
-            // the moment it was resumed. Re-fetch instead.
-            crate::engine::ResumeState::None => start = 0,
+            crate::engine::ResumeState::None => {
+                if !crate::engine::has_sidecar(part_path) {
+                    // Full length and no sidecar at all: the engine never got
+                    // to write one, which only happens when the file was
+                    // written sequentially (below the segmentation floor, or
+                    // a drive that cannot range). Those bytes are whole — the
+                    // app was killed after the last byte but before the rename.
+                    // Rename it into place instead of re-downloading it, which
+                    // is exactly what made a folder of images re-fetch every
+                    // finished photo on the next resume.
+                    tokio::fs::rename(part_path, final_path).await?;
+                    done.store(base + size, Ordering::Relaxed);
+                    return Ok(());
+                }
+                // A sidecar exists but does not belong to this file (stale,
+                // or a different file's plan under the same name): the bytes
+                // underneath cannot be trusted. Re-fetch from zero.
+                start = 0;
+            }
         }
     }
     if size > 0 && start > size {
@@ -4241,7 +4279,19 @@ async fn run_share_download(
                 done.store(size, Ordering::Relaxed);
                 return Ok(());
             }
-            crate::engine::ResumeState::Partial | crate::engine::ResumeState::None => start = 0,
+            crate::engine::ResumeState::Partial => start = 0,
+            crate::engine::ResumeState::None => {
+                if !crate::engine::has_sidecar(part_path) {
+                    // Same as `run_provider_download`: a full-length partial
+                    // with no sidecar was written sequentially (a small share
+                    // file), so the bytes are whole and only the rename was
+                    // lost. Renaming avoids re-fetching it on resume.
+                    tokio::fs::rename(part_path, final_path).await?;
+                    done.store(size, Ordering::Relaxed);
+                    return Ok(());
+                }
+                start = 0;
+            }
         }
     }
     if size > 0 && start > size {
@@ -4525,6 +4575,38 @@ mod tests {
         text.push_str("{\"fid\":\"c\",\"name\":\"c.txt\",\"size\":1}\n");
         tokio::fs::write(&path, text).await.unwrap();
         assert!(read_listing(&path).await.is_none(), "a broken line forces a walk");
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// The manifest lives in `<store>/folders/<id>.jsonl`. That `folders/`
+    /// directory is created lazily on the *first* write, so a fresh install
+    /// (where it has never existed) must still persist its listing. Without
+    /// this every append failed with ENOENT and was silently swallowed, the
+    /// manifest was never saved, and a resume re-walked the whole tree —
+    /// which on a drive with thousands of files tripped the rate limit, dropped
+    /// subtrees, and made the progress look like it started over.
+    #[tokio::test]
+    async fn a_missing_manifest_directory_is_created_on_first_write() {
+        let dir = std::env::temp_dir().join(format!("yy-manifest-mkdir-{}", now_millis()));
+        // Deliberately do NOT create `dir`: the parent is missing, exactly as
+        // on a machine that has never written a folder manifest before.
+        let path = dir.join("folders").join("abc.jsonl");
+        assert!(!path.parent().unwrap().exists());
+
+        let file = FolderFile {
+            fid: "b".to_string(),
+            name: "b.txt".to_string(),
+            relative_dir: PathBuf::new(),
+            size: 3,
+        };
+        append_manifest(&path, &file).await;
+        append_manifest_end(&path).await;
+
+        assert!(path.exists(), "the manifest directory must be created");
+        let listing = read_listing(&path).await.expect("the written listing reads back");
+        assert!(listing.complete);
+        assert_eq!(listing.files.len(), 1);
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
@@ -4880,6 +4962,144 @@ mod tests {
         assert!(other.exists(), "unrelated files are untouched");
         // No part path at all is a no-op, not a panic.
         discard_partial(&sample("t4", "failed", None)).await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// A small file (below the segmentation floor) is written sequentially,
+    /// so a `.part` at its full length with *no* sidecar is genuinely complete
+    /// — the app was killed after the last byte landed but before the rename.
+    /// Resuming must rename it into place without fetching another byte.
+    ///
+    /// The old code read "full length, no plan" as `ResumeState::None` and
+    /// treated it like an engine-preallocated sparse file: it set `start = 0`,
+    /// which made `write_stream` open the file with `File::create` and truncate
+    /// the good bytes. The user saw the bar snap to zero and the same photo
+    /// download again — exactly the "续传清零、重复下载" report for a folder of
+    /// images (every one of them is below 8 MiB and takes this path).
+    #[tokio::test]
+    async fn a_finished_small_file_partial_is_renamed_not_refetched() {
+        use bytes::Bytes;
+        use futures_util::stream;
+
+        struct CountingSeqDrive {
+            payload: Vec<u8>,
+            fetches: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl DriveProvider for CountingSeqDrive {
+            fn id(&self) -> crate::providers::ProviderId {
+                crate::providers::ProviderId::Quark
+            }
+            fn capabilities(&self) -> crate::providers::Capabilities {
+                crate::providers::Capabilities::BASIC
+            }
+            async fn auth_state(&self) -> crate::providers::AuthState {
+                unimplemented!()
+            }
+            async fn logout(&self) -> AppResult<()> {
+                Ok(())
+            }
+            async fn account(&self) -> AppResult<Option<crate::share::AccountInfo>> {
+                Ok(None)
+            }
+            async fn list(&self, _dir: &str) -> AppResult<crate::providers::DirListing> {
+                unimplemented!()
+            }
+            async fn resolve_path(&self, _dir: &str) -> AppResult<Vec<crate::providers::PathNode>> {
+                unimplemented!()
+            }
+            async fn make_dir(&self, _parent: &str, _name: &str) -> AppResult<String> {
+                unimplemented!()
+            }
+            async fn rename(&self, _fid: &str, _name: &str) -> AppResult<()> {
+                unimplemented!()
+            }
+            async fn delete(&self, _fids: &[String]) -> AppResult<()> {
+                unimplemented!()
+            }
+            async fn transfer_entries(
+                &self,
+                _fids: &[String],
+                _to: &str,
+                _copy: bool,
+            ) -> AppResult<usize> {
+                unimplemented!()
+            }
+            async fn search(
+                &self,
+                _dir: &str,
+                _keyword: &str,
+                _limit: u32,
+            ) -> AppResult<Vec<crate::providers::SearchHit>> {
+                unimplemented!()
+            }
+            async fn open_download(&self, _fid: &str, start: u64) -> AppResult<DownloadHandle> {
+                self.fetches
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let tail = self.payload[start as usize..].to_vec();
+                let body = stream::once(async move { Ok(Bytes::from(tail)) });
+                Ok(DownloadHandle {
+                    size: self.payload.len() as u64,
+                    md5: None,
+                    stream: Box::new(Box::pin(body)),
+                })
+            }
+            async fn upload(
+                &self,
+                _local: &Path,
+                _parent: &str,
+                _name: &str,
+                _sink: Arc<dyn UploadSink>,
+                _token: CancellationToken,
+            ) -> AppResult<Option<String>> {
+                unimplemented!()
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("yy-small-resume-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let part = dir.join("photo.jpg.part");
+        let final_path = dir.join("photo.jpg");
+
+        // 64 KB: well under MIN_SEGMENTED, so it takes the single-stream path
+        // and the engine never writes a sidecar for it.
+        let payload: Vec<u8> = (0u32..64 * 1024).map(|i| (i % 251) as u8).collect();
+        let size = payload.len() as u64;
+        // Simulate a crash after the bytes were written but before the rename:
+        // the partial is at full length and there is no `.yyparts` sidecar.
+        tokio::fs::write(&part, &payload).await.unwrap();
+        // No `.yyparts` sidecar: the small-file path never produces one.
+
+        let concrete = Arc::new(CountingSeqDrive {
+            payload: payload.clone(),
+            fetches: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let drive: Arc<dyn DriveProvider> = concrete.clone();
+        let done = Arc::new(AtomicU64::new(0));
+        run_provider_download_for_test(
+            &drive,
+            "fid",
+            &part,
+            &final_path,
+            size,
+            Arc::clone(&done),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("resume of a finished partial must succeed");
+
+        assert_eq!(
+            concrete.fetches.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a complete partial must not be re-fetched"
+        );
+        assert!(!part.exists(), "the partial must be renamed away");
+        assert!(final_path.exists(), "the file must land at its final name");
+        let got = tokio::fs::read(&final_path).await.unwrap();
+        assert_eq!(got, payload, "the final file must keep the bytes that were already on disk");
+        assert_eq!(done.load(Ordering::Relaxed), size);
+
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }
