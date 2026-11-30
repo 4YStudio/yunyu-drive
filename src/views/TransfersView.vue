@@ -417,7 +417,7 @@ function statusLabel(task: TransferTask) {
       // A folder is walking and downloading at the same time; before the first
       // file shows up there is nothing to count, so say what it is doing.
       if (isFolderish(task)) {
-        if (task.listing && !task.size) return "读取中";
+        if (task.listing) return "统计中";
         return isFolder(task) ? "下载中" : "上传中";
       }
       return task.kind === "download" ? "下载中" : "上传中";
@@ -555,16 +555,22 @@ async function loadChildren() {
   }
 }
 
-/** The files worth showing: the ones being fetched now and the ones that gave
- *  up, so a failure can be pointed at instead of only counted. Waiting files
- *  would be a queue of thousands and say nothing about the current work. */
+/** The files worth showing: the ones being fetched now, the ones waiting
+ *  for a download slot (queued — their link may already be parsed), and the
+ *  ones that gave up, so a failure can be pointed at instead of only counted.
+ *  Showing the queued ones keeps the expanded list from looking empty while a
+ *  folder is midway through. */
 const activeKids = computed(() => {
   const shown = children.value.filter((kid) =>
-    ["running", "hashing", "failed", "canceled"].includes(kid.status),
+    ["queued", "running", "hashing", "failed", "canceled"].includes(kid.status),
   );
   const rank = (kid: TransferTask) =>
-    kid.status === "failed" || kid.status === "canceled" ? 1 : 0;
-  return shown.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
+    kid.status === "failed" || kid.status === "canceled"
+      ? 2
+      : kid.status === "queued"
+        ? 0
+        : 1;
+  return shown.sort((a, b) => rank(b) - rank(a) || a.name.localeCompare(b.name));
 });
 
 const failedKids = computed(() =>
@@ -837,7 +843,9 @@ onActivated(() => {
                   {{ task.childrenDone ?? 0 }} / {{ task.childrenTotal ?? 0 }} 个文件
                 </span>
                 <span v-if="task.listing" class="dot">·</span>
-                <span v-if="task.listing" class="task-pool">正在读取</span>
+                <span v-if="task.listing" class="task-pool">
+                  <Icon name="loader" :size="11" spin /> 统计中
+                </span>
                 <template v-if="task.childrenFailed">
                   <span class="dot">·</span>
                   <span class="task-error">{{ task.childrenFailed }} 个文件失败</span>
@@ -946,7 +954,7 @@ onActivated(() => {
             <p v-if="activeKids.length === 0" class="kids-empty">
               {{
                 task.listing
-                  ? "正在读取文件夹…"
+                  ? "正在统计文件夹…"
                   : isFolderUpload(task)
                     ? "没有正在上传的文件"
                     : "没有正在下载的文件"
@@ -963,6 +971,7 @@ onActivated(() => {
             >
               <div class="kid-head">
                 <span class="kid-name truncate" :title="kid.name">{{ kid.name }}</span>
+                <span v-if="kid.status === 'queued'" class="kid-state">排队中</span>
                 <span class="kid-size mono">
                   {{
                     kid.status === "failed" || kid.status === "canceled"
@@ -971,7 +980,7 @@ onActivated(() => {
                   }}
                 </span>
                 <button
-                  v-if="kid.status === 'running' || kid.status === 'hashing'"
+                  v-if="['queued', 'running', 'hashing'].includes(kid.status)"
                   class="kid-act"
                   type="button"
                   title="跳过这个文件，不再下载它"
@@ -1576,6 +1585,12 @@ onActivated(() => {
 }
 .kid-size {
   text-align: right;
+  color: var(--text-3);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.kid-state {
+  flex: none;
   color: var(--text-3);
   font-size: 11px;
   white-space: nowrap;

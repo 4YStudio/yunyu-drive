@@ -1663,6 +1663,20 @@ impl DriveProvider for AliyunProvider {
         true
     }
 
+    /// Populates the reusable url cache so the eventual `open_download` finds
+    /// the link already minted. The cache lives 120 s ([`URL_REUSE`]), so a
+    /// warmed link is almost certainly still fresh when its download slot
+    /// opens; the singleflight in [`Self::cached_url`] collapses any race with
+    /// the real mint into one call.
+    async fn warm_download(&self, fid: &str) -> AppResult<()> {
+        let _ = self.cached_url(fid).await?;
+        Ok(())
+    }
+
+    fn supports_warm_download(&self) -> bool {
+        true
+    }
+
     async fn open_download_range(&self, fid: &str, start: u64, end: Option<u64>) -> RangeResult {
         // One url per file per couple of minutes: minting per range looked like
         // a good way to spread segments over CDN nodes, but it also asked the

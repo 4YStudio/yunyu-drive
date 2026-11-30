@@ -1872,7 +1872,7 @@ impl TransferManager {
             }
         }
 
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<FolderFile>(512);
+        let (tx, walk_rx) = tokio::sync::mpsc::channel::<FolderFile>(512);
         // The sidecar remembers every file found so far *and* every listing that
         // already completed. Resuming therefore neither re-lists the whole tree
         // (which is what hammered the drive's API into "too many requests") nor
@@ -1914,6 +1914,78 @@ impl TransferManager {
                 walk_folder(walker, start, PathBuf::new(), tx, source, cache, storing).await;
             });
         }
+
+        // Pre-warm stage: resolve each file's download link *before* it lands in
+        // the dispatcher, so a freed download slot spends its time moving bytes
+        // instead of waiting on a url mint. It is a transparent passthrough —
+        // files arrive in the same order — with a bounded buffer sized to the
+        // download concurrency: up to that many files have their link ready and
+        // waiting when a slot opens. Warm is best-effort: a failed mint just
+        // falls through to the real download, which mints again.
+        //
+        // Warming is *concurrent* (via `buffered`, which keeps output order) so
+        // a slow mint for one file does not block warming the next — the same
+        // per-fid singleflight that 0.4.15 added makes parallel mints for
+        // different files safe while coalescing any race for the same file.
+        //
+        // Only 阿里云盘 reports `supports_warm_download()` (its url cache lives
+        // 120 s). Every other drive skips this whole stage, so its path stays
+        // byte-for-byte what it was before — no extra per-file stat, no extra
+        // task, no changed ordering.
+        let mut rx: tokio::sync::mpsc::Receiver<FolderFile> = if drive.supports_warm_download() {
+            let warm_capacity = {
+                let cfg = self.limit_downloads.load(Ordering::Relaxed) as usize;
+                cfg.clamp(1, FOLDER_WINDOW)
+            };
+            let warm_concurrency = warm_capacity.clamp(1, 8);
+            let (warm_tx, warm_rx) = tokio::sync::mpsc::channel::<FolderFile>(warm_capacity);
+            {
+                use futures_util::StreamExt;
+                let warmer = Arc::clone(&drive);
+                let stop = token.clone();
+                let base = root.clone();
+                tokio::spawn(async move {
+                    let mut stream = tokio_stream::wrappers::ReceiverStream::new(walk_rx)
+                        .map(|file| {
+                            let d = Arc::clone(&warmer);
+                            let base = base.clone();
+                            async move {
+                                // Skip files already on disk: on a resume the
+                                // dispatcher drops these without downloading,
+                                // so minting a link for them would be thousands
+                                // of wasted API calls — exactly the 429 pattern
+                                // this pipeline is meant to avoid.
+                                let path = if file.relative_dir.as_os_str().is_empty() {
+                                    base.join(&file.name)
+                                } else {
+                                    crate::paths::safe_join(&base, &file.relative_dir)
+                                        .join(&file.name)
+                                };
+                                if !file_complete(&path, file.size).await {
+                                    // Swallowed on purpose: the dispatcher's
+                                    // own `open_download` is the source of
+                                    // truth. A warm failure must never stop a
+                                    // download.
+                                    let _ = d.warm_download(&file.fid).await;
+                                }
+                                file
+                            }
+                        })
+                        .buffered(warm_concurrency);
+                    while let Some(file) = stream.next().await {
+                        if stop.is_cancelled() {
+                            return;
+                        }
+                        if warm_tx.send(file).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+            warm_rx
+        } else {
+            walk_rx
+        };
 
         // Bytes are kept per file and never decrease. A file that was half
         // downloaded, paused and then resumed used to be counted once for the
@@ -2195,10 +2267,11 @@ impl TransferManager {
             let size = bytes_found.max(transferred);
             done = done_files.len() as u64;
             failed = failed_files.len() as u64;
-            // "读取中" only while the walk has starved the queue — saying it
-            // the whole way through is what made the row flip between two
-            // states even though bytes were flowing.
-            let listing = walking && live.is_empty() && front.is_empty();
+            // True while the tree is still being walked (file count / total
+            // size not final yet). It clears the moment the walk ends, so the
+            // row shows a "统计中" hint while counting and nothing once the
+            // totals are known — even if downloads are still running.
+            let listing = walking;
             self.patch(&id, &app, move |t| {
                 t.transferred = transferred;
                 t.size = size;

@@ -6688,6 +6688,7 @@ dependencies = [
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
  "tokio",
+ "tokio-stream",
  "tokio-util",
  "toml 0.9.12+spec-1.1.0",
 ]

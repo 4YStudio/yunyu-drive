@@ -565,6 +565,28 @@ pub trait DriveProvider: Send + Sync {
         false
     }
 
+    /// Warms the download link for `fid` before a slot is free to fetch it.
+    ///
+    /// Minting a signed url is a network round-trip that, until now, happened
+    /// *after* the download slot was acquired — so the slot sat idle while the
+    /// link was being resolved. A folder pre-warms the next few files so the
+    /// slot spends its time moving bytes, not waiting on a mint.
+    ///
+    /// Default is a no-op: only drives with a reusable url cache (阿里云盘,
+    /// whose cache lives 120 s) override it. Overriding it anywhere else would
+    /// pay for a mint that is thrown away when the actual download mints again.
+    async fn warm_download(&self, _fid: &str) -> AppResult<()> {
+        Ok(())
+    }
+
+    /// Whether [`Self::warm_download`] does real work. Drives without a
+    /// reusable url cache return the default `false`, and the folder pipeline
+    /// skips the warm stage entirely — no extra per-file stat, no extra task —
+    /// so they keep the exact path they had before.
+    fn supports_warm_download(&self) -> bool {
+        false
+    }
+
     /// Uploads `local` into `parent` as `name`, reporting through `sink`.
     /// Returns the new file's native id when the drive reports one.
     async fn upload(
