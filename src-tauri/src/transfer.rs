@@ -2009,16 +2009,26 @@ impl TransferManager {
                             crate::paths::safe_join(&root, &file.relative_dir)
                         };
                         let key = file_key(&file.relative_dir, &file.name);
-                        if !resuming.is_empty() && !resuming.contains(&key) {
-                            // Not one of the unfinished ones: park it, the walk
-                            // resumes once the queue of partials is drained.
-                            held.push_back(file);
-                            continue;
-                        }
+                        // A finished file is free: it costs no slot and no
+                        // network, so count it toward progress *before* the
+                        // partial-queue parking below. Previously the complete
+                        // check ran after the `held` branch, which meant every
+                        // already-downloaded photo was parked while the run
+                        // drained its `.part` files — the bar sat at 0 until
+                        // then, which looked like the resume had failed.
                         if file_complete(&dir.join(&file.name), file.size).await {
                             stored.insert(key.clone(), file.size);
                             done_files.insert(key);
-                        } else if made_dirs.insert(dir.clone())
+                            continue;
+                        }
+                        if !resuming.is_empty() && !resuming.contains(&key) {
+                            // Not one of the unfinished ones and not complete:
+                            // park it, the walk resumes once the queue of
+                            // partials is drained.
+                            held.push_back(file);
+                            continue;
+                        }
+                        if made_dirs.insert(dir.clone())
                             && tokio::fs::create_dir_all(&dir).await.is_err()
                         {
                             failed_files.insert(key);

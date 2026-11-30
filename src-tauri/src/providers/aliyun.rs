@@ -148,7 +148,19 @@ pub struct AliyunProvider {
     /// lives four hours, so it is re-minted on a timer only to spread the load
     /// over nodes, not because it expired.
     urls: tokio::sync::Mutex<std::collections::HashMap<String, SignedUrl>>,
+    /// One in-flight mint per file id, so concurrent requests for the *same*
+    /// file share a single `get_download_url` call (the original guard against
+    /// the 429 storm) while requests for *different* files mint in parallel.
+    ///
+    /// The old code held `urls` across the network call, which serialised every
+    /// mint in the process: a folder of a thousand images could only fetch one
+    /// download address at a time, no matter how high the concurrency was set.
+    inflight: tokio::sync::Mutex<std::collections::HashMap<String, Arc<MintSlot>>>,
 }
+
+/// One `get_download_url` call shared by every concurrent request for the same
+/// file. Resolves to the minted (url, size) or the error the mint hit.
+type MintSlot = tokio::sync::OnceCell<Result<(String, u64), AppError>>;
 
 /// One minted url and when it was minted.
 struct SignedUrl {
@@ -171,6 +183,7 @@ impl AliyunProvider {
             client: std::sync::OnceLock::new(),
             referer: std::sync::OnceLock::new(),
             urls: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+            inflight: tokio::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -915,29 +928,68 @@ impl AliyunProvider {
 
     /// The url of a file, minted at most once per [`URL_REUSE`].
     ///
-    /// The lock is held across the mint on purpose: a segmented download starts
-    /// dozens of range requests at the same instant, and letting them all mint
-    /// is exactly what caused the 429 storm.
+    /// Concurrency: a cached hit returns without any network call. On a miss
+    /// the mint runs **outside** every lock, so different files mint in
+    /// parallel — but the same file's concurrent callers share one mint via a
+    /// per-fid [`tokio::sync::OnceCell`]. That singleflight is what keeps the
+    /// original 429 guard (a segmented download of one file used to ask for a
+    /// new url per segment) without serialising the rest of the folder.
     async fn cached_url(&self, fid: &str) -> AppResult<(String, u64)> {
-        let mut urls = self.urls.lock().await;
-        if let Some(entry) = urls.get(fid) {
-            if entry.at.elapsed() < URL_REUSE {
-                return Ok((entry.url.clone(), entry.size));
+        // 1. Cache hit: a fresh entry wins immediately.
+        {
+            let urls = self.urls.lock().await;
+            if let Some(entry) = urls.get(fid) {
+                if entry.at.elapsed() < URL_REUSE {
+                    return Ok((entry.url.clone(), entry.size));
+                }
             }
         }
-        let (url, size) = self.download_url(fid).await?;
-        if urls.len() > 64 {
-            urls.clear();
+        // 2. Grab (or create) the singleflight slot for this fid, then drop the
+        //    lock before doing any network I/O.
+        let slot = {
+            let mut inflight = self.inflight.lock().await;
+            match inflight.get(fid) {
+                Some(cell) => Arc::clone(cell),
+                None => {
+                    let cell: Arc<MintSlot> = Arc::new(tokio::sync::OnceCell::new());
+                    inflight.insert(fid.to_string(), Arc::clone(&cell));
+                    cell
+                }
+            }
+        };
+        // 3. The first arrival mints; everyone else waits on the same cell.
+        let result = slot
+            .get_or_init(|| async {
+                let minted = self.download_url(fid).await;
+                if let Ok((url, size)) = &minted {
+                    let mut urls = self.urls.lock().await;
+                    if urls.len() > 64 {
+                        urls.clear();
+                    }
+                    urls.insert(
+                        fid.to_string(),
+                        SignedUrl {
+                            url: url.clone(),
+                            size: *size,
+                            at: std::time::Instant::now(),
+                        },
+                    );
+                }
+                minted.map_err(|e| e.clone())
+            })
+            .await
+            .clone();
+        // 4. Free the slot so the next miss can mint again (a failed mint must
+        //    not poison this fid forever).
+        {
+            let mut inflight = self.inflight.lock().await;
+            if let Some(cell) = inflight.get(fid) {
+                if Arc::ptr_eq(cell, &slot) {
+                    inflight.remove(fid);
+                }
+            }
         }
-        urls.insert(
-            fid.to_string(),
-            SignedUrl {
-                url: url.clone(),
-                size,
-                at: std::time::Instant::now(),
-            },
-        );
-        Ok((url, size))
+        result
     }
 
     /// Drops a url that the CDN rejected, so the next range mints a fresh one.
