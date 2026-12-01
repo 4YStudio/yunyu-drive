@@ -864,6 +864,7 @@ function pick(id: ProviderId) {
   display: flex;
   align-items: center;
   gap: 9px;
+  width: 100%;
   padding: 8px 9px;
   border-radius: var(--radius-sm);
   text-align: left;
