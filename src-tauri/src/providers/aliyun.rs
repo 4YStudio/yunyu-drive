@@ -1713,11 +1713,18 @@ impl DriveProvider for AliyunProvider {
                 &body[..body.len().min(300)]
             );
             // 5xx is one CDN node having a bad minute (the 503 nginx page seen
-            // in the logs). Dropping the url makes the next round land on
-            // another node instead of failing the whole download.
+            // in the logs). Drop the cached url so the retry mints a fresh one
+            // that usually lands on another node, then hand it back as a
+            // *retryable* failure — NOT `Expired`. Returning `Expired` made the
+            // worker stop the segment at once without retrying, so a file whose
+            // every segment hit a transient 503 wrote zero bytes, had its plan
+            // discarded as "not resumable", and restarted from scratch — a
+            // five-hour loop that never moved the bar.
             if transient_status(code) {
                 self.forget_url(fid).await;
-                return RangeResult::Expired;
+                return RangeResult::Failed(AppError::new(format!(
+                    "下载节点暂时不可用（HTTP {code}），已换节点重试"
+                )));
             }
             return RangeResult::Failed(AppError::new(format!("下载失败（HTTP {code}）：{body}")));
         }

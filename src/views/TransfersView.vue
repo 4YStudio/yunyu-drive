@@ -623,7 +623,7 @@ async function toggleExpand(task: TransferTask) {
   // Children are hidden from the event stream on purpose — a big folder has
   // thousands of them and each event would re-render this list. The open row
   // polls instead, and only while it is open.
-  childTimer = setInterval(loadChildren, 900);
+  childTimer = setInterval(loadChildren, 600);
 }
 
 onDeactivated(collapse);
@@ -1491,7 +1491,11 @@ onActivated(() => {
   color: var(--up);
 }
 .task-pool {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   color: var(--text-2);
+  white-space: nowrap;
 }
 .dot {
   opacity: 0.55;
