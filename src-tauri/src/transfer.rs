@@ -2046,7 +2046,16 @@ impl TransferManager {
             // Files parked while the partials drained still have to start after
             // the walk is over, so the queue — not the walk — is what keeps
             // dispatching possible.
-            let can_take = live.len() < FOLDER_WINDOW && (walking || !front.is_empty());
+            //
+            // The dispatch window tracks the user's download concurrency plus a
+            // small pipeline buffer: a freed slot should find its next file
+            // already queued (and, for 阿里云盘, its link already warmed), but a
+            // folder of thousands must not park 24 rows in "排队中" when the
+            // setting says "download one at a time".
+            let configured = self.limit_downloads.load(Ordering::Relaxed) as usize;
+            let live_cap = drive_slots(&folder.provider, false, configured as u64) as usize + 2;
+            let live_cap = live_cap.clamp(1, FOLDER_WINDOW);
+            let can_take = live.len() < live_cap && (walking || !front.is_empty());
             tokio::select! {
                 biased;
                 _ = token.cancelled() => {

@@ -14,6 +14,7 @@
 //! * Uploads are S3 multipart: `upload_request` → presigned part urls → PUT each
 //!   part → `s3_complete_multipart_upload` → `upload_complete`.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -63,6 +64,13 @@ pub struct Pan123Provider {
     profile: RwLock<Option<AccountInfo>>,
     /// Set once a fetch ran so a failure is not retried on every render.
     profile_tried: std::sync::atomic::AtomicBool,
+    /// `fid -> entry` for rows a listing already handed us. A download needs
+    /// the etag + s3keyflag of the file, and without this cache every file
+    /// re-walks the whole tree from the root (`locate`) to find them — a folder
+    /// of a thousand files paid that walk *per file*, which is what made each
+    /// tiny photo take 40–90 s. The folder walk already reads every row, so it
+    /// fills this cache; a miss falls back to the walk.
+    entries: RwLock<HashMap<String, Pan123Entry>>,
 }
 
 impl Pan123Provider {
@@ -72,6 +80,7 @@ impl Pan123Provider {
             credential_path,
             profile: RwLock::new(None),
             profile_tried: std::sync::atomic::AtomicBool::new(false),
+            entries: RwLock::new(HashMap::new()),
         }
     }
 
@@ -273,6 +282,18 @@ impl Pan123Provider {
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
+        // Cache every row this listing returns: the walk and the UI both come
+        // through here, and a download needs the same row's etag/s3keyflag.
+        // Without this each file re-walks the tree to find them. A row without
+        // a usable id is ignored — it could never be looked up anyway.
+        {
+            let mut cache = self.entries.write().await;
+            for item in &items {
+                if let Some(entry) = row_to_entry(item) {
+                    cache.insert(entry.id.to_string(), entry);
+                }
+            }
+        }
         Ok((items, total))
     }
 
@@ -485,12 +506,42 @@ impl Pan123Provider {
     }
 
     /// Fetches the listing entry for `fid` (needed for etag + s3key flag).
+    ///
+    /// First asks the cache the listings fill; only a miss walks the tree.
     async fn find_entry(&self, fid: &str) -> AppResult<Pan123Entry> {
-        Ok(self.locate(fid).await?.1)
+        if let Some(entry) = self.entries.read().await.get(fid).cloned() {
+            return Ok(entry);
+        }
+        let entry = self.locate(fid).await?.1;
+        self.entries
+            .write()
+            .await
+            .insert(fid.to_string(), entry.clone());
+        Ok(entry)
     }
 }
 
+/// Builds the download/copy fields from one `/api/file/list/new` row, or `None`
+/// when the row has no usable FileId.
+fn row_to_entry(item: &Value) -> Option<Pan123Entry> {
+    let id = item.get("FileId").and_then(|v| v.as_i64())?;
+    let text = |key: &str| {
+        item.get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    Some(Pan123Entry {
+        id,
+        etag: text("Etag"),
+        s3_key_flag: text("S3KeyFlag"),
+        name: text("FileName"),
+        size: item.get("Size").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as u64,
+    })
+}
+
 /// The fields a download or a copy needs from one listing row.
+#[derive(Clone)]
 struct Pan123Entry {
     id: i64,
     etag: String,
