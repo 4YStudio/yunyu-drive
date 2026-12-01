@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { AnimatePresence, motion } from "motion-v";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import Icon from "@/components/Icon.vue";
 import { popHidden, popLeaveTransition, popShown, popTransition } from "@/lib/motion";
+import { IS_TAURI } from "@/lib/host";
 import type { MenuItem } from "@/lib/menu";
 
 const props = defineProps<{
@@ -15,6 +17,7 @@ const emit = defineEmits<{ select: [string]; close: [] }>();
 
 const root = ref<HTMLElement | null>(null);
 const pos = ref({ x: props.x, y: props.y });
+let unlistenWindowFocus: (() => void) | null = null;
 
 function clamp() {
   if (!root.value) return;
@@ -36,7 +39,17 @@ watch(
     clamp();
     window.addEventListener("pointerdown", onOutside, true);
     window.addEventListener("keydown", onKey);
+    // In a plain browser the window losing focus fires `blur`. In the Tauri
+    // webview it does NOT when the whole app is defocused (Alt-Tab away), so
+    // the menu would stay stuck on screen until clicked. Mirror the native
+    // window focus state and close on blur.
     window.addEventListener("blur", close);
+    if (IS_TAURI) {
+      const win = getCurrentWindow();
+      unlistenWindowFocus = await win.onFocusChanged(({ payload: focused }) => {
+        if (!focused) close();
+      });
+    }
   },
 );
 
@@ -50,6 +63,10 @@ function close() {
   window.removeEventListener("pointerdown", onOutside, true);
   window.removeEventListener("keydown", onKey);
   window.removeEventListener("blur", close);
+  if (unlistenWindowFocus) {
+    unlistenWindowFocus();
+    unlistenWindowFocus = null;
+  }
   emit("close");
 }
 onBeforeUnmount(close);

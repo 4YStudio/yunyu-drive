@@ -1617,6 +1617,15 @@ impl TransferManager {
         let mut first_error: Option<String> = None;
         let mut last_bytes = 0u64;
         let mut last_at = Instant::now();
+        // Smoothed folder speed: bytes arrive in bursts, so a pure per-tick
+        // delta reads 0 on the ticks between bursts and the row blinks between
+        // a number and a dash. Average over a few ticks and hold the last real
+        // rate through the gaps, the same way the per-file ticker does.
+        let mut speed_samples: std::collections::VecDeque<u64> =
+            std::collections::VecDeque::new();
+        const SPEED_WINDOW: usize = 3;
+        let mut speed_hold = SpeedHold::new();
+        const SPEED_HOLD: Duration = Duration::from_millis(2500);
         let mut skipped = 0u64;
 
         loop {
@@ -1738,7 +1747,7 @@ impl TransferManager {
             }
             let now = Instant::now();
             let elapsed = now.duration_since(last_at).as_secs_f64();
-            let speed = if elapsed > 0.05 {
+            let instant_speed = if elapsed > 0.05 {
                 bytes.saturating_sub(last_bytes) as f64 / elapsed
             } else {
                 0.0
@@ -1747,6 +1756,19 @@ impl TransferManager {
                 last_bytes = bytes;
                 last_at = now;
             }
+            speed_samples.push_back((instant_speed * elapsed) as u64);
+            while speed_samples.len() > SPEED_WINDOW {
+                speed_samples.pop_front();
+            }
+            let window_secs = elapsed * speed_samples.len() as f64;
+            let averaged = if window_secs > 0.05 {
+                speed_samples.iter().sum::<u64>() as f64 / window_secs
+            } else {
+                0.0
+            };
+            // Hold the last real rate through a burst gap so the readout does
+            // not blink between a number and a dash every 400 ms.
+            let speed = speed_hold.apply(averaged, now, SPEED_HOLD);
             let (done_count, failed_count) = (done_files.len() as u64, failed_files.len() as u64);
             let error_now = first_error.clone();
             self.patch(&id, &app, move |t| {
@@ -2018,6 +2040,12 @@ impl TransferManager {
         let mut bytes_total = 0u64;
         let (mut done, mut failed) = (0u64, 0u64);
         let mut first_error: Option<String> = None;
+        // Hold the folder's summed speed through the gaps between child-file
+        // switches: a child finishing drops its speed to 0 at once, and the
+        // next one starts at 0 for a tick, so the sum blinks to a dash even
+        // though bytes are still flowing overall.
+        let mut speed_hold = SpeedHold::new();
+        const FOLDER_SPEED_HOLD: Duration = Duration::from_millis(2500);
 
         loop {
             if resuming.is_empty() && !held.is_empty() {
@@ -2047,14 +2075,14 @@ impl TransferManager {
             // the walk is over, so the queue — not the walk — is what keeps
             // dispatching possible.
             //
-            // The dispatch window tracks the user's download concurrency plus a
-            // small pipeline buffer: a freed slot should find its next file
-            // already queued (and, for 阿里云盘, its link already warmed), but a
-            // folder of thousands must not park 24 rows in "排队中" when the
-            // setting says "download one at a time".
+            // The dispatch window follows the user's download concurrency in a
+            // strict 1:2 ratio: with N simultaneous downloads, up to 2N files
+            // are live (N downloading + N queued, their links already warmed),
+            // so a freed slot always has its next file ready without the queue
+            // growing past what the setting implies.
             let configured = self.limit_downloads.load(Ordering::Relaxed) as usize;
-            let live_cap = drive_slots(&folder.provider, false, configured as u64) as usize + 2;
-            let live_cap = live_cap.clamp(1, FOLDER_WINDOW);
+            let live_cap = (drive_slots(&folder.provider, false, configured as u64) as usize * 2)
+                .clamp(1, FOLDER_WINDOW);
             let can_take = live.len() < live_cap && (walking || !front.is_empty());
             tokio::select! {
                 biased;
@@ -2271,6 +2299,7 @@ impl TransferManager {
                 }
                 (speed, pairs)
             };
+            let folder_speed = speed_hold.apply(live_speed, Instant::now(), FOLDER_SPEED_HOLD);
             let transferred = folder_bytes(&stored, &live_pairs);
             bytes_total = transferred;
             let size = bytes_found.max(transferred);
@@ -2284,7 +2313,7 @@ impl TransferManager {
             self.patch(&id, &app, move |t| {
                 t.transferred = transferred;
                 t.size = size;
-                t.speed = live_speed;
+                t.speed = folder_speed;
                 t.listing = listing;
                 t.children_total = total;
                 t.children_done = done;
