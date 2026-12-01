@@ -575,18 +575,59 @@ async fn resolve_cdn_url(raw: &str) -> AppResult<String> {
             .map_err(|e| AppError::new(format!("网络初始化失败：{e}")))?,
         "123pan",
     );
+    // The edge CDN answers a redirect chain, but its nodes also drop the
+    // occasional connection (DNS hiccup, reset, read timeout). Each `.send()`
+    // failure used to bail out of the whole file with "解析下载地址失败", so a
+    // single flaky node turned a 600 KB photo into a 0 B error. Retry the send
+    // a few times with a short backoff before giving up.
+    const SEND_RETRIES: u32 = 3;
+    let mut last_send_err: Option<AppError> = None;
     for _ in 0..3 {
-        let res = client
-            .get(&url)
-            .streaming()
-            // The edge host rejects requests without a referer.
-            .header(reqwest::header::REFERER, "https://yun.123pan.com/")
-            .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
-            // A range keeps this hop cheap; the real download re-requests anyway.
-            .header(reqwest::header::RANGE, "bytes=0-1")
-            .send()
-            .await
-            .map_err(|e| AppError::new(format!("解析下载地址失败：{e}")))?;
+        let res = {
+            let mut outcome: Option<Result<reqwest::Response, AppError>> = None;
+            for attempt in 0..SEND_RETRIES {
+                match client
+                    .get(&url)
+                    .streaming()
+                    // The edge host rejects requests without a referer.
+                    .header(reqwest::header::REFERER, "https://yun.123pan.com/")
+                    .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
+                    // A range keeps this hop cheap; the real download re-requests anyway.
+                    .header(reqwest::header::RANGE, "bytes=0-1")
+                    .send()
+                    .await
+                {
+                    Ok(res) => {
+                        outcome = Some(Ok(res));
+                        break;
+                    }
+                    Err(e) => {
+                        let err = AppError::new(format!("解析下载地址失败：{e}"));
+                        last_send_err = Some(err);
+                        if attempt + 1 < SEND_RETRIES {
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                300 * (attempt as u64 + 1),
+                            ))
+                            .await;
+                        }
+                    }
+                }
+            }
+            match outcome {
+                Some(Ok(res)) => res,
+                Some(Err(e)) => {
+                    crate::ylog!("123pan: resolve_cdn_url send failed after retries: {e}");
+                    return Err(e);
+                }
+                None => {
+                    let e = last_send_err
+                        .take()
+                        .unwrap_or_else(|| AppError::new("解析下载地址失败"));
+                    crate::ylog!("123pan: resolve_cdn_url send failed: {e}");
+                    return Err(e);
+                }
+            }
+        };
         let status = res.status();
         if let Some(loc) = res
             .headers()
@@ -619,10 +660,16 @@ async fn resolve_cdn_url(raw: &str) -> AppResult<String> {
             url = next;
             continue;
         }
+        let detail = body.chars().take(200).collect::<String>();
+        crate::ylog!(
+            "123pan: resolve_cdn_url no usable url | status={} | body={}",
+            status.as_u16(),
+            detail
+        );
         return Err(AppError::new(format!(
             "123 云盘没有返回可用的下载地址（HTTP {}）：{}",
             status.as_u16(),
-            body.chars().take(200).collect::<String>()
+            detail
         )));
     }
     Ok(url)
