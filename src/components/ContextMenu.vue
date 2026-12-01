@@ -18,6 +18,7 @@ const emit = defineEmits<{ select: [string]; close: [] }>();
 const root = ref<HTMLElement | null>(null);
 const pos = ref({ x: props.x, y: props.y });
 let unlistenWindowFocus: (() => void) | null = null;
+let pollTimer: ReturnType<typeof setInterval> | null = null;
 
 function clamp() {
   if (!root.value) return;
@@ -39,16 +40,23 @@ watch(
     clamp();
     window.addEventListener("pointerdown", onOutside, true);
     window.addEventListener("keydown", onKey);
-    // In a plain browser the window losing focus fires `blur`. In the Tauri
-    // webview it does NOT when the whole app is defocused (Alt-Tab away), so
-    // the menu would stay stuck on screen until clicked. Mirror the native
-    // window focus state and close on blur.
+    // Close on window/app defocus. Layered because each platform misses some:
+    //   - `blur`            works in a plain browser and some Tauri targets,
+    //   - `visibilitychange` fires on minimize / virtual-desktop switch,
+    //   - `onFocusChanged`  is immediate on Windows and macOS,
+    //   - on Linux (WebKitGTK) NONE of these reliably fire on Alt-Tab, so we
+    //     also poll `isFocused()` while open: one cheap IPC every 400ms, and
+    //     it stops the instant the menu closes.
     window.addEventListener("blur", close);
+    document.addEventListener("visibilitychange", onVisibility);
     if (IS_TAURI) {
       const win = getCurrentWindow();
       unlistenWindowFocus = await win.onFocusChanged(({ payload: focused }) => {
         if (!focused) close();
       });
+      pollTimer = setInterval(() => {
+        void checkNativeFocus();
+      }, 400);
     }
   },
 );
@@ -59,13 +67,30 @@ function onOutside(event: PointerEvent) {
 function onKey(event: KeyboardEvent) {
   if (event.key === "Escape") close();
 }
+function onVisibility() {
+  if (document.hidden) close();
+}
+async function checkNativeFocus() {
+  if (!IS_TAURI) return;
+  try {
+    const focused = await getCurrentWindow().isFocused();
+    if (!focused) close();
+  } catch {
+    /* runtime unavailable — the event signals still cover the common cases */
+  }
+}
 function close() {
   window.removeEventListener("pointerdown", onOutside, true);
   window.removeEventListener("keydown", onKey);
   window.removeEventListener("blur", close);
+  document.removeEventListener("visibilitychange", onVisibility);
   if (unlistenWindowFocus) {
     unlistenWindowFocus();
     unlistenWindowFocus = null;
+  }
+  if (pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
   }
   emit("close");
 }
