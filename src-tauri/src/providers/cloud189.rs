@@ -1413,6 +1413,18 @@ impl DriveProvider for Cloud189Provider {
         if matches!(status, 401 | 403 | 410 | 412) {
             return RangeResult::Expired;
         }
+        // A transient 5xx is one CDN node having a bad minute, not a drive
+        // that cannot do ranges. Without this a 503 fell through to the
+        // `status != 206` branch below and was misread as RangeIgnored,
+        // which makes the engine abandon segmentation for this file on a
+        // hiccup that a simple retry would have recovered from.
+        if matches!(status, 500 | 502 | 503 | 504) {
+            let body = res.text().await.unwrap_or_default();
+            return RangeResult::Failed(AppError::new(format!(
+                "天翼云盘下载节点暂时不可用（HTTP {status}）：{}",
+                head(&body, 120)
+            )));
+        }
         if start > 0 && status != 206 {
             return RangeResult::RangeIgnored;
         }
