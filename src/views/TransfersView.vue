@@ -4,6 +4,7 @@ import { computed, onActivated, onDeactivated, onMounted, ref, watch } from "vue
 import { motion } from "motion-v";
 import { barTransition, rowEnter } from "@/lib/motion";
 import Icon from "@/components/Icon.vue";
+import ContextMenu from "@/components/ContextMenu.vue";
 import ChunkFooter from "@/components/ChunkFooter.vue";
 import EmptyState from "@/components/EmptyState.vue";
 import Segmented from "@/components/Segmented.vue";
@@ -14,6 +15,7 @@ import { PROVIDERS, type TransferTask } from "@/lib/types";
 import { errText, formatSize, formatSpeed, formatEta, taskErrorText } from "@/lib/format";
 import { useChunkedRows } from "@/lib/progressive";
 import { app, forgetTransfers, refreshTransfers, toast } from "@/store/app";
+import type { MenuItem } from "@/lib/menu";
 
 /**
  * Two independent axes, as two rows of tabs:
@@ -125,22 +127,73 @@ onDeactivated(() => {
 });
 
 /** Right-click menu: the actions that belong to one specific row. */
-const menu = ref<{ task: TransferTask; x: number; y: number } | null>(null);
+const menu = ref<{ open: boolean; x: number; y: number; target: TransferTask | null }>({
+  open: false,
+  x: 0,
+  y: 0,
+  target: null,
+});
 
 function openMenu(ev: MouseEvent, task: TransferTask) {
-  // Keep the menu inside the window: opening it near the right edge used to
-  // clip the labels.
-  const width = 178;
-  const height = 196;
-  menu.value = {
-    task,
-    x: Math.min(ev.clientX, window.innerWidth - width - 8),
-    y: Math.min(ev.clientY, window.innerHeight - height - 8),
-  };
+  menu.value = { open: true, x: ev.clientX, y: ev.clientY, target: task };
 }
 
 function closeMenu() {
-  menu.value = null;
+  menu.value.open = false;
+}
+
+const menuItems = computed<MenuItem[]>(() => {
+  const task = menu.value.target;
+  if (!task) return [];
+  const moving = task.status === "running" || task.status === "hashing";
+  return [
+    {
+      id: "pin",
+      label: task.pinned ? "取消置顶" : "置顶，优先开始",
+      icon: "arrow-up",
+    },
+    {
+      id: "resume",
+      label: task.status === "paused" ? "继续" : "暂停",
+      icon: task.status === "paused" ? "play" : "pause",
+      // A finished or failed task has nothing to pause/resume.
+      disabled: !moving && task.status !== "paused",
+    },
+    { id: "copy-path", label: "复制路径", icon: "copy" },
+    { id: "reveal", label: "在文件夹中显示", icon: "external" },
+    {
+      id: "limit",
+      label: "限速…",
+      icon: "gauge",
+      hint: task.limitKbps ? `${task.limitKbps} KB/s` : "不限速",
+    },
+    { id: "remove", label: "移除任务", icon: "trash", danger: true, separatorBefore: true },
+  ];
+});
+
+function onMenuSelect(id: string) {
+  const task = menu.value.target;
+  if (!task) return;
+  switch (id) {
+    case "pin":
+      void togglePin(task);
+      break;
+    case "resume":
+      void resumeOne(task);
+      break;
+    case "copy-path":
+      void copyPath(task);
+      break;
+    case "reveal":
+      void revealTask(task);
+      break;
+    case "limit":
+      openLimit(task);
+      break;
+    case "remove":
+      void removeOne(task);
+      break;
+  }
 }
 
 async function togglePin(task: TransferTask) {
@@ -1067,54 +1120,16 @@ onActivated(() => {
       </Modal>
     </div>
 
-    <!-- right-click menu: actions that belong to one row. Teleported to the
-         body because the row lives inside a transformed wrapper, which turns
-         `position: fixed` into "fixed inside that element" — that is what put
-         the menu away from the pointer. -->
-    <Teleport to="body">
-    <div v-if="menu" class="menu-scrim" @click="closeMenu" @contextmenu.prevent="closeMenu">
-      <div class="menu" :style="{ left: `${menu.x}px`, top: `${menu.y}px` }" @click.stop>
-        <button class="menu-item" @click="togglePin(menu.task)">
-          <Icon name="arrow-up" :size="13" />
-          <span>{{ menu.task.pinned ? "取消置顶" : "置顶，优先开始" }}</span>
-        </button>
-        <button
-          v-if="menu.task.status === 'running' || menu.task.status === 'hashing'"
-          class="menu-item"
-          @click="resumeOne(menu.task)"
-        >
-          <Icon name="pause" :size="13" />
-          <span>暂停</span>
-        </button>
-        <button
-          v-else-if="menu.task.status === 'paused'"
-          class="menu-item"
-          @click="resumeOne(menu.task)"
-        >
-          <Icon name="play" :size="13" />
-          <span>继续</span>
-        </button>
-        <button class="menu-item" @click="copyPath(menu.task)">
-          <Icon name="copy" :size="13" />
-          <span>复制路径</span>
-        </button>
-        <button class="menu-item" @click="revealTask(menu.task)">
-          <Icon name="external" :size="13" />
-          <span>在文件夹中显示</span>
-        </button>
-        <button class="menu-item" @click="openLimit(menu.task)">
-          <Icon name="gauge" :size="13" />
-          <span>限速…</span>
-          <span class="menu-note">{{ menu.task.limitKbps ? menu.task.limitKbps + " KB/s" : "不限速" }}</span>
-        </button>
-        <div class="menu-sep" />
-        <button class="menu-item menu-item--bad" @click="removeOne(menu.task)">
-          <Icon name="trash" :size="13" />
-          <span>移除任务</span>
-        </button>
-      </div>
-    </div>
-    </Teleport>
+    <!-- right-click menu: shared component (same one FilesView uses), so the
+         look, animation and close-on-defocus behaviour are identical everywhere. -->
+    <ContextMenu
+      :open="menu.open"
+      :x="menu.x"
+      :y="menu.y"
+      :items="menuItems"
+      @select="onMenuSelect"
+      @close="closeMenu"
+    />
   </section>
 </template>
 
@@ -1128,11 +1143,6 @@ onActivated(() => {
 }
 .task-limit {
   color: var(--up);
-}
-.menu-note {
-  margin-left: auto;
-  color: var(--text-3);
-  font-size: 11.8px;
 }
 .lim-row {
   display: flex;
@@ -1171,45 +1181,6 @@ onActivated(() => {
 .lim-chip:hover {
   border-color: var(--fill);
   color: var(--text);
-}
-.menu-scrim {
-  position: fixed;
-  inset: 0;
-  z-index: 40;
-}
-.menu {
-  position: fixed;
-  min-width: 178px;
-  padding: 4px;
-  border-radius: var(--radius-md);
-  background: var(--bg);
-  border: 1px solid var(--line-strong);
-  box-shadow: 0 12px 28px rgb(0 0 0 / 18%);
-}
-.menu-item {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  padding: 7px 9px;
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--text-1);
-  font-size: 12px;
-  text-align: left;
-  cursor: pointer;
-}
-.menu-item:hover {
-  background: var(--bg-sunken);
-}
-.menu-item--bad {
-  color: var(--danger, #e0554f);
-}
-.menu-sep {
-  height: 1px;
-  margin: 4px 6px;
-  background: var(--line);
 }
 .transfers {
   display: flex;
