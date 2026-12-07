@@ -159,6 +159,14 @@ macro_rules! ylog {
     };
 }
 
+/// Frontend → disk log. `console.*` only feeds the in-memory ring buffer;
+/// this writes to `app.log` too, so a user can reproduce a focus bug and hand
+/// over something I can read from the file. Deliberately tagged `diag`.
+#[tauri::command]
+pub fn log_file(message: String) {
+    write(format_args!("[diag] {message}"));
+}
+
 /// Lines newer than `since`, for the in-app console.
 #[tauri::command]
 pub fn logs_tail(since: u64, limit: Option<usize>) -> Vec<LogLine> {

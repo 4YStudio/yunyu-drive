@@ -243,6 +243,7 @@ pub fn run() {
             logging::logs_clear,
             logging::logs_file,
             logging::log_emit,
+            logging::log_file,
             logging::net_tail,
             logging::net_clear,
         ])
