@@ -928,20 +928,60 @@ impl TransferManager {
     /// download that is the file (or, for a folder, the tree) on disk, and for
     /// an unfinished one its `.part` placeholder, which would otherwise linger
     /// forever with nothing pointing at it.
-    pub async fn remove(&self, id: &str, app: &AppHandle, purge_local: bool) -> AppResult<()> {
-        // Only a live worker needs a grace period; sleeping unconditionally made
-        // every removal feel sluggish and delayed deleting the partial file.
-        if self.cancel(id).await {
-            // Give the worker a beat to observe the cancellation and close its
-            // file handle before the partial file is unlinked.
+    pub async fn remove(
+        &self,
+        id: &str,
+        app: &AppHandle,
+        providers: Option<&crate::providers::Providers>,
+        purge_local: bool,
+    ) -> AppResult<()> {
+        // Cancel the parent *and* every child worker before dropping the
+        // records. Each file child has its own cancellation token, so without
+        // this a child keeps writing its `.part` — or even finishes a file —
+        // after the folder row is gone, and the deleted files "come back".
+        let child_ids = self.child_ids(id).await;
+        let mut stopped = self.cancel(id).await;
+        for cid in &child_ids {
+            if self.cancel(cid).await {
+                stopped = true;
+            }
+        }
+        if stopped {
+            // Give the workers a beat to observe cancellation and close their
+            // file handles before the partial files are unlinked.
             tokio::time::sleep(Duration::from_millis(120)).await;
         }
-        let removed = self.tasks.write().await.remove(id);
-        if let Some(task) = removed {
-            purge_task_files(&task, purge_local).await;
-        }
-        for child in self.remove_children(id).await {
-            purge_task_files(&child, purge_local).await;
+        // Take the parent and all its children in one lock so nothing can be
+        // re-added between the two removals.
+        let (parent, children) = {
+            let mut tasks = self.tasks.write().await;
+            let parent = tasks.remove(id);
+            let mut children = Vec::new();
+            for cid in &child_ids {
+                if let Some(task) = tasks.remove(cid) {
+                    children.push(task);
+                }
+            }
+            (parent, children)
+        };
+        let Some(parent) = parent else {
+            return Ok(());
+        };
+        if purge_local {
+            // `local_path` is the folder's root on disk (the user's chosen
+            // download dir for a folder download). Never `remove_dir_all` that —
+            // only delete the files this task produced, then prune the empty
+            // subdirectories, stopping at the root.
+            purge_local_tree(&parent, &children).await;
+            // Uploads leave finished files on the drive: drop those too (only
+            // the ones this task actually uploaded — skipped pre-existing files
+            // never got a task record, so they are safe).
+            purge_remote(providers, &parent, &children).await;
+        } else {
+            discard_partial(&parent).await;
+            for child in &children {
+                discard_partial(child).await;
+            }
         }
         self.drop_manifest(id).await;
         let _ = app.emit(EVENT_REMOVED, id.to_string());
@@ -1029,43 +1069,78 @@ impl TransferManager {
 
     /// Drops many task records (and their partial files), returning the ids that
     /// actually existed.
-    pub async fn remove_many(&self, ids: &[String], purge_local: bool) -> Vec<String> {
-        let mut removed = Vec::new();
-        let mut discarded = Vec::new();
+    pub async fn remove_many(
+        &self,
+        ids: &[String],
+        providers: Option<&crate::providers::Providers>,
+        purge_local: bool,
+    ) -> Vec<String> {
+        // Cancel every parent *and* its children up front (each child has its
+        // own token), so a folder's in-flight workers can't finish a file after
+        // the row is gone.
+        let mut child_ids: Vec<String> = Vec::new();
+        for id in ids {
+            child_ids.extend(self.child_ids(id).await);
+        }
         let mut stopped = false;
         for id in ids {
             if self.cancel(id).await {
                 stopped = true;
             }
         }
-        // Same beat as `remove`: let the workers close their handles first — but
-        // one beat for the whole batch, not one per task, or removing a thousand
-        // running downloads would take two minutes.
+        for cid in &child_ids {
+            if self.cancel(cid).await {
+                stopped = true;
+            }
+        }
+        // One beat for the whole batch, not one per task, or removing a
+        // thousand running downloads would take two minutes.
         if stopped {
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
+        // Take parents and children in one lock, grouped per parent.
+        let mut parents: Vec<TransferTask> = Vec::new();
+        let mut removed_ids: Vec<String> = Vec::new();
+        let mut orphans: Vec<TransferTask> = Vec::new();
         {
             let mut tasks = self.tasks.write().await;
             for id in ids {
                 if let Some(task) = tasks.remove(id) {
-                    removed.push(id.clone());
-                    discarded.push(task);
+                    removed_ids.push(id.clone());
+                    parents.push(task);
+                }
+            }
+            for cid in &child_ids {
+                if let Some(task) = tasks.remove(cid) {
+                    orphans.push(task);
                 }
             }
         }
-        for task in discarded {
-            purge_task_files(&task, purge_local).await;
-        }
-        for id in &removed {
-            for child in self.remove_children(id).await {
-                purge_task_files(&child, purge_local).await;
+        // Group children by their parent id so each parent's purge sees its own.
+        let mut by_parent: std::collections::HashMap<String, Vec<TransferTask>> =
+            std::collections::HashMap::new();
+        for child in orphans {
+            if let Some(pid) = &child.parent {
+                by_parent.entry(pid.clone()).or_default().push(child);
             }
-            self.drop_manifest(id).await;
         }
-        if !removed.is_empty() {
+        for parent in &parents {
+            let children = by_parent.remove(&parent.id).unwrap_or_default();
+            if purge_local {
+                purge_local_tree(parent, &children).await;
+                purge_remote(providers, parent, &children).await;
+            } else {
+                discard_partial(parent).await;
+                for child in &children {
+                    discard_partial(child).await;
+                }
+            }
+            self.drop_manifest(&parent.id).await;
+        }
+        if !removed_ids.is_empty() {
             self.persist().await;
         }
-        removed
+        removed_ids
     }
 
     /// Live files of a folder task, for the expanded row in the transfer list.
@@ -2382,17 +2457,17 @@ impl TransferManager {
         }
     }
 
-    /// Hidden children belong to their folder task: dropping the folder drops
-    /// them too.
-    async fn remove_children(&self, parent: &str) -> Vec<TransferTask> {
-        let mut tasks = self.tasks.write().await;
-        let ids: Vec<String> = tasks
+    /// Ids of the hidden children of a folder task, without removing them.
+    /// Used to cancel every in-flight worker before the records are dropped —
+    /// otherwise a child keeps writing its `.part` (or finishes a file) after
+    /// the parent was removed, and the files "come back" after deletion.
+    async fn child_ids(&self, parent: &str) -> Vec<String> {
+        self.tasks
+            .read()
+            .await
             .values()
             .filter(|t| t.parent.as_deref() == Some(parent))
             .map(|t| t.id.clone())
-            .collect();
-        ids.into_iter()
-            .filter_map(|cid| tasks.remove(&cid))
             .collect()
     }
 
@@ -4554,35 +4629,25 @@ async fn discard_partial(task: &TransferTask) {
 /// The partial file always goes (nothing else references it), and with
 /// `purge_local` the finished output goes too: a download's file, a folder
 /// task's tree, or a cross-drive task's staging directory.
-async fn purge_task_files(task: &TransferTask, purge_local: bool) {
-    discard_partial(task).await;
-    if !purge_local {
+/// Deletes what a removed task left on disk — *only* what this transfer
+/// produced. Uploads are skipped here (their `local_path` is the user's own
+/// source); their drive-side leftovers are cleaned by `purge_remote`.
+async fn purge_local_tree(parent: &TransferTask, children: &[TransferTask]) {
+    // Partials always go: nothing else references a `.part`.
+    discard_partial(parent).await;
+    for child in children {
+        discard_partial(child).await;
+    }
+    if parent.kind == "upload" {
         return;
     }
-    // An upload's `local_path` is the user's *source* file: deleting it would
-    // destroy data the drive never owned. Uploads clean up nothing locally.
-    if task.kind == "upload" {
-        return;
-    }
-    let path = PathBuf::from(&task.local_path);
-    if task.kind == "folder" {
-        if !path.is_dir() {
-            return;
-        }
-        if task.status == "done" {
-            let _ = tokio::fs::remove_dir_all(&path).await;
-            return;
-        }
-        // A half-finished folder is not a folder to throw away: the files that
-        // did finish are complete and the user may want them. Only the
-        // placeholders go, plus the dirs that held nothing else.
-        remove_placeholders(&path).await;
-        return;
-    }
-    if task.kind == "cross" {
-        if path.is_dir() {
-            let _ = tokio::fs::remove_dir_all(&path).await;
-        }
+    let path = PathBuf::from(&parent.local_path);
+    // A folder download / cross-drive staging dir lives in a directory created
+    // for this task (`unique_path` guarantees it didn't exist before), so
+    // removing the whole tree deletes only what this transfer produced —
+    // including the root dir itself, which is what used to be left empty.
+    if path.is_dir() {
+        let _ = tokio::fs::remove_dir_all(&path).await;
         return;
     }
     if path.is_file() {
@@ -4590,33 +4655,46 @@ async fn purge_task_files(task: &TransferTask, purge_local: bool) {
     }
 }
 
-/// Deletes `*.part` files below `dir` and any directory that ends up empty.
-async fn remove_placeholders(dir: &Path) {
-    let mut stack = vec![dir.to_path_buf()];
-    let mut dirs = Vec::new();
-    while let Some(current) = stack.pop() {
-        dirs.push(current.clone());
-        let Ok(mut entries) = tokio::fs::read_dir(&current).await else {
-            continue;
-        };
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("part"))
-            {
-                crate::engine::discard_progress(&path);
-                let _ = tokio::fs::remove_file(&path).await;
-            }
+/// Removes the files an upload put on the drive. Only called when the user
+/// chose to purge, and only for the fids this task actually uploaded: skipped
+/// pre-existing files (same name/size, or conflict policy "skip") never got a
+/// task record, so their fids are absent here and are safe.
+async fn purge_remote(
+    providers: Option<&crate::providers::Providers>,
+    parent: &TransferTask,
+    children: &[TransferTask],
+) {
+    if parent.kind != "upload" {
+        return;
+    }
+    let Some(providers) = providers else {
+        return;
+    };
+    let mut by_provider: HashMap<crate::providers::ProviderId, Vec<String>> = HashMap::new();
+    let mut collect = |fid: &str| {
+        if let Ok(id) = crate::providers::EntryId::parse(fid) {
+            by_provider.entry(id.provider).or_default().push(id.native);
+        }
+    };
+    if let Some(fid) = &parent.fid {
+        collect(fid);
+    }
+    for child in children {
+        if let Some(fid) = &child.fid {
+            collect(fid);
         }
     }
-    // Deepest first, so a parent can become empty once its children are gone.
-    dirs.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
-    for path in dirs {
-        if path != dir {
-            let _ = tokio::fs::remove_dir(&path).await;
+    for (provider, natives) in by_provider {
+        if natives.is_empty() {
+            continue;
+        }
+        let Ok(drive) = providers.get(provider) else {
+            continue;
+        };
+        // Best-effort: a failed cleanup must not break removing the task row,
+        // and the user is told via the log.
+        if let Err(err) = drive.delete(&natives).await {
+            crate::ylog!("删除已上传文件失败（{provider:?}，{}个）：{err}", natives.len());
         }
     }
 }

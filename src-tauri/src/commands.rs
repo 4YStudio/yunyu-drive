@@ -1110,9 +1110,10 @@ pub async fn transfer_remove(
     id: String,
     purge_local: Option<bool>,
 ) -> AppResult<()> {
+    let providers = state.providers().await.ok();
     state
         .transfers
-        .remove(&id, &app, purge_local.unwrap_or(false))
+        .remove(&id, &app, providers.as_deref(), purge_local.unwrap_or(false))
         .await
 }
 
@@ -1172,9 +1173,10 @@ pub async fn transfers_bulk(
             Ok(changed.len())
         }
         "remove" => {
+            let providers = state.providers().await.ok();
             let gone = state
                 .transfers
-                .remove_many(&ids, purge_local.unwrap_or(false))
+                .remove_many(&ids, providers.as_deref(), purge_local.unwrap_or(false))
                 .await;
             if !gone.is_empty() {
                 let _ = app.emit(crate::transfer::EVENT_REMOVED_MANY, &gone);
@@ -1290,7 +1292,7 @@ pub(crate) async fn resume_task(
                 .transfers
                 .start_upload(app.clone(), crate::transfer::DownloadCtx::Provider(drive), job)
                 .await?;
-            let _ = state.transfers.remove(&id, &app, false).await;
+            let _ = state.transfers.remove(&id, &app, None, false).await;
             return Ok(fresh);
         };
         let provider = ProviderId::parse(&dir.provider)

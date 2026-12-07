@@ -518,6 +518,12 @@ async function nextRemove(queue: TransferTask[]) {
     await applyRemove([head], removeMemory);
     return nextRemove(queue);
   }
+  // Uploads always ask: removing one also deletes the files already uploaded
+  // to the drive, which is destructive and cannot be undone.
+  if (head.kind === "upload") {
+    removeAsk.value = { task: head, queue };
+    return;
+  }
   if (head.status !== "done") {
     // Nothing finished: the placeholders and partial trees go without asking.
     await applyRemove([head], true);
@@ -590,6 +596,11 @@ async function applyRemove(tasks: TransferTask[], purgeLocal: boolean) {
 
 /** Path shown in the confirm dialog: a folder task owns the whole tree. */
 const removeTarget = computed(() => removeAsk.value?.task.localPath ?? "");
+const removeIsUpload = computed(() => removeAsk.value?.task.kind === "upload");
+const removeProviderName = computed(() => {
+  const p = removeAsk.value?.task.provider ?? "";
+  return PROVIDERS.find((x) => x.id === p)?.name ?? p;
+});
 
 // ------------------------------------------------------------ expand a folder ---
 
@@ -1075,20 +1086,31 @@ onActivated(() => {
         :width="430"
         @close="cancelRemove"
       >
-        <p class="rm-text">
-          <b>{{ removeAsk?.task.name }}</b> 已经下载完成，本地文件还在：
-        </p>
-        <p class="rm-path mono" :title="removeTarget">{{ removeTarget }}</p>
-        <p class="rm-hint">
-          只移除记录不会动这个文件；移除并删除会把它从磁盘上删掉（无法恢复）。
-        </p>
+        <template v-if="removeIsUpload">
+          <p class="rm-text">
+            移除 <b>{{ removeAsk?.task.name }}</b> 会同时删除已经传到
+            {{ removeProviderName }} 上的文件（{{ removeProviderName }} 的回收站，可恢复）。
+          </p>
+          <p class="rm-hint">只移除记录会保留网盘上的文件；移除并删除会把它们清掉。</p>
+        </template>
+        <template v-else>
+          <p class="rm-text">
+            <b>{{ removeAsk?.task.name }}</b> 已经下载完成，本地文件还在：
+          </p>
+          <p class="rm-path mono" :title="removeTarget">{{ removeTarget }}</p>
+          <p class="rm-hint">
+            只移除记录不会动这个文件；移除并删除会把它从磁盘上删掉（无法恢复）。
+          </p>
+        </template>
         <label v-if="(removeAsk?.queue.length ?? 0) > 0" class="rm-remember">
           <input v-model="removeRest" type="checkbox" />
           <span>对剩下的 {{ removeAsk?.queue.length }} 项都这样处理</span>
         </label>
         <template #footer>
           <button class="btn" @click="cancelRemove">取消</button>
-          <button class="btn btn--danger" @click="confirmRemove(true)">移除并删除文件</button>
+          <button class="btn btn--danger" @click="confirmRemove(true)">
+            {{ removeIsUpload ? "移除并删除网盘文件" : "移除并删除文件" }}
+          </button>
           <button class="btn btn--solid" @click="confirmRemove(false)">只移除记录</button>
         </template>
       </Modal>
