@@ -440,7 +440,7 @@ pub async fn open_web_login_139(
             .map_err(|err| AppError::new(format!("地址解析失败：{err}")))?,
         1180.0,
         800.0,
-        |cookies| Some(cookie_value_139(cookies)),
+        |cookies| Some(cookie_value_139(cookies)).filter(|v| !v.is_empty()),
         |state, token| {
             Box::pin(async move {
                 // Keep whatever token worked before: if the fresh one turns out
