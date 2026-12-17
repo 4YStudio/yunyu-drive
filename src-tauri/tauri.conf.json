@@ -48,7 +48,7 @@
     "copyright": "Copyright (C) 2026 4YStudio",
     "licenseFile": "../LICENSE",
     "shortDescription": "云语聚合网盘桌面客户端",
-    "longDescription": "一个把夸克、中国移动云盘、阿里云盘、123 云盘、百度网盘聚合在一个界面里的桌面客户端，基于 Tauri 2 与 Vue 3 构建。",
+    "longDescription": "一个多网盘聚合客户端：支持夸克、中国移动云盘、阿里云盘、123 云盘、百度网盘、天翼云盘、115 网盘，基于 Tauri 2 与 Vue 3 构建。",
     "linux": {
       "deb": {
         "desktopTemplate": "desktop-template.hbs"

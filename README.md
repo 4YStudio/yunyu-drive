@@ -4,9 +4,12 @@
 
 # 云语聚合网盘
 
-**把夸克、中国移动云盘、阿里云盘、123 云盘、百度网盘、天翼云盘、115 网盘装进同一个窗口。**
+**把多个网盘装进同一个窗口。**
 
 一套文件浏览、一套上传下载队列、一套传输列表、一套分享流程。
+
+当前支持的网盘：夸克、中国移动云盘、阿里云盘、123 云盘、百度网盘、天翼云盘、115 网盘
+（完整清单与差异见[支持的网盘](#支持的网盘)）。
 
 [![Release](https://img.shields.io/github/v/release/4YStudio/yunyu-drive?label=release&color=0b0b0c)](https://github.com/4YStudio/yunyu-drive/releases/latest)
 [![Build](https://github.com/4YStudio/yunyu-drive/actions/workflows/release.yml/badge.svg)](https://github.com/4YStudio/yunyu-drive/actions/workflows/release.yml)
@@ -33,9 +36,9 @@
 <tr>
 <td width="50%" valign="top">
 
-**五盘合一**
+**多网盘合一**
 
-侧边栏切换网盘，登录状态、容量条、文件列表互相独立。
+同时接入多个网盘（清单见[支持的网盘](#支持的网盘)），侧边栏切换网盘，登录状态、容量条、文件列表互相独立。
 每个盘有独立的头像、昵称与「关于」信息，左下角账号区跟着当前网盘走。
 
 **纯黑白双主题**
@@ -77,7 +80,7 @@
 
 **分段并发下载**
 
-六个盘都走多连接分段下载：按文件大小自适应连接数（8 MB 以下单流），每路只取
+各网盘都走多连接分段下载：按文件大小自适应连接数（8 MB 以下单流），每路只取
 一段区间，谁先完成谁再领新片，慢连接会被判定后换新连接而不是拖死整个任务。
 连接上限按盘实测分别设定 —— 夸克按账号限速，512 路才到 24 MB/s；阿里云盘按 IP
 限速，64 路已封顶；天翼云盘按**单连接**限速，128 路才到 10.7 MB/s（单流只有
@@ -85,14 +88,14 @@
 直链过期、CDN 回 200 错误页、服务端不认 `Range` 都有对应处理，
 断点续传把分片计划写进 `.part.yyparts`，重启后按原偏移继续。
 
-**分享链接（夸克、移动、阿里、123、百度、天翼六个盘支持）**
+**分享链接**
 
-粘贴链接即可预览、逐级浏览子目录、批量转存到自己网盘或下载到本地。
+当前支持的网盘都能打开分享链接：粘贴链接即可预览、逐级浏览子目录、批量转存到自己网盘或下载到本地。
 支持系统深链 `yunyu-drive://share?url=…`，夸克官网的 `qklink://` 也照收。
 
 **创建分享 · 我的分享**
 
-五个盘可建可撤（139 除外）。「我的分享」列出已建分享的标题、链接、提取码、
+所有受支持的网盘都可建可撤。「我的分享」列出已建分享的标题、链接、提取码、
 到期时间与浏览 / 转存 / 下载次数，可以复制链接或直接取消。
 天翼云盘一次只能分享一个文件或文件夹，访问码由它自己生成（4 位，不能自定义）。
 
@@ -124,12 +127,15 @@
   `data:`，所以由后端带上网盘要求的 `Referer` 下载后内联（阿里预览 CDN 缺 referer 会 403）。
   前端同一 URL 只取一次、并发 4 个，失败自动回退到文件图标。
 - **大目录不会卡死**：列表只挂载前 200 行，滚到底部再续 200（状态栏显示「已显示 N / M」）。
-- **六个盘都显示真实头像和昵称**：头像由 Rust 侧下载后内联成 `data:` URL，结果缓存在凭据文件里，
+- **各网盘都显示真实头像和昵称**：头像由 Rust 侧下载后内联成 `data:` URL，结果缓存在凭据文件里，
   第二次启动不再联网；拿不到时回退到昵称首字。
 - **凭据只存本地**：`~/.config/yunyu-drive/`，权限 `0600`。
 - **登录凭据不落日志**，错误统一转成中文文案（`src-tauri/src/error.rs`）。
 
 ## 支持的网盘
+
+下表是当前版本支持的网盘清单——增删网盘时只要同步这张表（以及官网首页的网盘列表）即可，
+其余文案不写死数量。
 
 | 网盘 | 登录方式 | 后端 | 说明 |
 | --- | --- | --- | --- |
@@ -141,7 +147,7 @@
 | <img src="public/netdisk-cloud189.png" width="18" align="top" /> 天翼云盘 | App 扫码（QR） | 自实现，网页版 `api.cloud.189.cn` | HMAC-SHA1 会话签名 + MD5 分享签名；上传支持秒传，分享一次只能选一项 |
 | <img src="public/netdisk-115.png" width="18" align="top" /> 115 网盘 | Cookie 粘贴 / 内置网页扫码 | 自实现，网页版 `webapi.115.com` + 客户端 `uplb/proapi.115.com` | 上传走 P-224 ECDH 加密的 `initupload`，下载/分享走 RSA 加密直链；`fid` 与 `cid` 是两套 id |
 
-> 源码里仍能找到 `quark` 的痕迹：那是**七个网盘之一**（`ProviderId::Quark`）以及夸克自己的
+> 源码里仍能找到 `quark` 的痕迹：那是**受支持的网盘之一**（`ProviderId::Quark`）以及夸克自己的
 > 接口地址与深链 `qklink://`（夸克官网「打开客户端」按钮会触发它）。这些都不是历史残留。
 
 ## 下载安装
@@ -266,7 +272,7 @@ yunyu-drive/
 │   ├── lib/motion.ts     全站动画语言（motion-v：面板展开 / 弹层 / 滑块 / 列表错开）
 │   └── styles/           tokens.css（设计令牌）+ global.css（原语）
 ├── src-tauri/
-│   ├── src/providers/    DriveProvider 抽象 + 七个网盘适配器
+│   ├── src/providers/    DriveProvider 抽象 + 各网盘适配器
 │   │   ├── mod.rs        trait、EntryId（`<provider>:<native>`）、Capabilities
 │   │   ├── quark.rs      夸克（libquarkpan）
 │   │   ├── yun139.rs     中国移动云盘（cloud139，路径 ↔ base64 id）
@@ -298,7 +304,7 @@ yunyu-drive/
 ├── vendor/               两个 crate 的源码（见 vendor/README.md）
 └── docs/
     ├── index.html        官网（单页，无构建步骤）
-    ├── assets/           site.css / site.js / logo 与七个网盘图标
+    ├── assets/           site.css / site.js / logo 与各网盘图标
     ├── *-light.png       四张界面截图（浅色 / 深色各一套）
     ├── provider-login.md 各网盘登录方式与凭据文件
     └── tauri-webkitgtk-flicker.md  页面切换闪烁的排查笔记
@@ -401,7 +407,7 @@ yunyu-drive/
 <details>
 <summary><b>分享链接的实现差异</b></summary>
 
-五个网盘的分享协议完全不同，`share.rs` 只负责按域名认出网盘，其余都交给各 provider 的
+各网盘的分享协议完全不同，`share.rs` 只负责按域名认出网盘，其余都交给各 provider 的
 `share_open` / `share_list` / `share_save` / `share_walk` / `share_link` / `share_cleanup`：
 
 | 网盘 | 浏览 | 转存 | 直接下载 |
@@ -423,7 +429,7 @@ yunyu-drive/
   `{"fileList":[{"fileId":…,"size":…,"etag":…,"type":0,"parentFileId":…,"fileName":…,"driveId":0}],"targetFileId":<目标文件夹>}`。
   用安卓风格的 `{"FileId":…}` + 顶层 `parentFileId` 会回 `code: 0` 但**什么都不复制**（静默空转），
   这也是之前把 123 的「复制」标成不支持的原因。
-- 七个网盘的列表排序由同一段代码决定（文件夹优先，再按名称小写排序），
+- 所有网盘的列表排序由同一段代码决定（文件夹优先，再按名称小写排序），
   时间戳也由同一个 `parse_time` 解析——123 的 `UpdateAt` 是 ISO 字符串、百度是秒、
   夸克是毫秒，各读一种形状会让列表显示 1970。
 - 139 的上传是自建的四步协议（`file/create` → 逐片 `PUT` → `file/complete`），

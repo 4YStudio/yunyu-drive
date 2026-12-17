@@ -6,7 +6,7 @@ name = "yunyu-drive"
 #   - Rust 代码里的版本来自 build.rs 注入的 env!("YUNYU_VERSION")。
 # Cargo 允许省略 version（缺省 0.0.0），因此升版本不需要动这个文件，
 # 也就不会牵动 Cargo.lock。
-description = "云语聚合网盘 —— 夸克 / 移动云盘 / 阿里云盘 / 123 云盘 / 百度网盘 聚合客户端"
+description = "云语聚合网盘 —— 多网盘聚合客户端（夸克 / 移动云盘 / 阿里云盘 / 123 云盘 / 百度网盘 / 天翼云盘 / 115 网盘）"
 license = "GPL-3.0-or-later"
 edition = "2021"
 rust-version = "1.88"
